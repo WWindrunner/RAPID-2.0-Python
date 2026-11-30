@@ -1,291 +1,293 @@
 # RAPID
-## v2.0, Apr-14-2026.
+## v2.0
+
+RAPID (RAdar-Produced Inundation Diary) maps surface water and floods from Sentinel-1
+SAR images. You give it the names of Sentinel-1 GRD scenes (or your own Gamma0 tifs);
+for each scene it writes a classified flood map (GeoTIFF) and a quicklook (PNG).
+
+The default run is real time: it does not wait for reanalysis data or for Sentinel-1
+coherence. An optional coherence step can refine the result later (see
+[Coherence step](#coherence-step-optional-off-by-default)).
 
 
-## Overview
+## 1. What you need
 
-This project is a Python implementation of the RAPID (RAdar-Produced Inundation Diary) version 2.0 flood mapping workflow, converted from an original MATLAB-based system. It processes SAR imagery to generate flood extent maps.
-
-The workflow is designed for large-scale processing and supports parallel execution on HPC systems (e.g., SLURM). It integrates multi-step processing including preprocessing, threshold estimation, classification, and post-processing.
-
-This repository aims to:
-
-1. Replace the MATLAB workflow with a fully Python-based pipeline
-
-2. Improve scalability and maintainability
-
-3. Enable flexible batch processing and automation
-
-
-## Requirements
-Create the RAPID processing environment:
-
-```
-conda env create -f requirements.yml
-```
-
-The complete download/preprocessing pipeline keeps its geospatial dependencies
-in a separate environment:
-
-```
-conda env create -f S1_download/s1pro.yml
-```
-
-The automatic-download environment is expected to have ESA SNAP configured.
-The pipeline runner uses Bash and standard GNU utilities such as `realpath`.
-
-
-## Data input requirements
-
-The required SAR inputs are linear Gamma0 power values, not amplitude and not
-dB values. VV and VH must be separate, local, single-band GeoTIFF files on
-exactly the same grid.
-
-Incidence-angle normalization is required by the algorithm, but an
-incidence-angle raster is not always required as an input:
-
-- If the Gamma0 rasters are already incidence-angle normalized, do not provide
-  `inc_angle_path`.
-- If they are not normalized, provide a local, single-band ellipsoid
-  incidence-angle GeoTIFF in degrees through `inc_angle_path`; RAPID will
-  perform the normalization internally.
-
-RAPID uses the following algorithm-specific normalization:
-
-```
-Gamma0_normalized = Gamma0 / cos(theta_ellipsoid)
-```
-
-where `theta_ellipsoid` is the ellipsoid incidence angle.
-
-`inc_angle_path` is different from `LIA_path`. The former is a degree raster
-used for incidence-angle normalization, while the latter is an optional binary
-terrain/mountain-shadow exclusion mask (`1` where LIA is greater than 50
-degrees).
-
-Other required auxiliary data, including Water Occurrence and land-cover
-maps, are downloaded automatically. To use local copies instead (for example
-when remote reads fail on an HPC), set any of these environment variables;
-unset, the downloads are unchanged:
-
-- `RAPID_GSW_DIR`: folder with the JRC GSW tiles `occurrence_<lon>_<lat>v1_4_2021.tif`.
-- `RAPID_WORLDCOVER_DIR`: folder with `ESA_WorldCover_10m_*_<tile>_Map.tif`
-  on the 3-degree grid. Tiles missing locally are read from the ESA 2021 v200
-  bucket; tiles that do not exist there either (open ocean) are skipped.
-- `RAPID_OCEAN_SHP`: ocean polygon shapefile used instead of the Natural Earth
-  download.
-
-## Usage
-
-RAPID currently processes one scene per run. It can be run either with
-command-line arguments or with a JSON configuration file. All parameters are
-equivalent between the two forms. Command-line options use a leading `--`,
-while JSON keys do not; for example, `--inc_angle_path` corresponds to
-`"inc_angle_path"`.
-
-### Command line
-
-The first SAR input is co-polarization (VV or HH), and the second is
-cross-polarization (VH or HV).
-
-```
-python -u RAPID.py '<Input_Gamma0_CoPol>' '<Input_Gamma0_CrossPol>' <Output_Folder> [options]
-```
-
-For input data that still requires incidence-angle normalization:
-
-```
-python -u RAPID.py '<Input_Gamma0_CoPol>' '<Input_Gamma0_CrossPol>' <Output_Folder> --inc_angle_path '<Ellipsoid_Incidence_Angle>'
-```
-
-To also apply terrain/mountain-shadow exclusion:
-
-```
-python -u RAPID.py '<Input_Gamma0_CoPol>' '<Input_Gamma0_CrossPol>' <Output_Folder> --inc_angle_path '<Ellipsoid_Incidence_Angle>' --LIA_path '<Binary_LIA_Mask>'
-```
-
-If no exclusion-mask options are supplied, exclusion masks are not applied.
-Important optional inputs also include `--ice_mask_path` for a binary
-snow/ice mask and `--desert_mask_path` for a binary desert/dark-area mask. In
-both masks, a value of 1 marks pixels to exclude.
-
-For HPC runs, temporary data can be directed to scratch storage with
-`--scratch_dir`, for example `--scratch_dir "$SLURM_TMPDIR"`.
-
-`--resume_morph` defaults to `True`: when `Cat_init` and `ThFine` outputs
-already exist in the output folder, binary classification is skipped and only
-the morphology stage runs. Pass `--resume_morph False` to rerun from the
-start. `--blockSizeMorph` (default 3000) sets the block size for both
-`morph_pre` and the final morphology; `--morphPreBlockSize` is an alias.
-
-### JSON configuration
-
-Run RAPID with a JSON file:
-
-```
-python -u RAPID.py <PATH_JSON>
-```
-
-Example:
-
-```json
-{
-  "OUT_PATH": "/path/to/output/",
-  "filepath_list": [
-    [
-      "/path/to/scene_001/Gamma0_VV.tif",
-      "/path/to/scene_001/Gamma0_VH.tif"
-    ]
-  ],
-  "inc_angle_path": "/path/to/scene_001/ellipsoid_incidence_angle.tif",
-  "LIA_path": "/path/to/scene_001/scene_001_LIA.tif",
-  "ice_mask_path": "/path/to/scene_001/snow_ice_mask.tif",
-  "cloud_mask_path": "/path/to/scene_001/cloud_reference_mask.tif",
-  "desert_mask_path": "/path/to/scene_001/desert_dark_area_mask.tif",
-  "granules": ["scene_001"]
-}
-```
-
-Omit `inc_angle_path` or set it to `null` when the Gamma0 inputs are already
-incidence-angle normalized. All JSON parameters use the same names and values
-as their command-line counterparts, without the leading `--`. `granules` sets
-the scene output-folder name; if it is empty, the name is derived from the
-input path.
-
-### SLURM template
-
-`submit_script.sh` provides an `sbatch` example:
-
-```
-export CDSE_USERNAME='username'
-export CDSE_PASSWORD='password'
-sbatch submit_script.sh
-```
-
-Edit the project, Conda, output, desert-mask, partition, and product-name
-placeholders in the template before submission. Credentials remain in the
-submitting environment rather than being stored in the script.
-
-### Complete pipeline from S1 product names
-
-`run_scenes.sh` processes product names in the exact order listed. A failed
-scene is reported and does not stop later scenes.
-
-Key environment variables:
-
-| Variable | Default | Purpose |
+| Item | Needed for | Notes |
 |---|---|---|
-| `OUTPUT_ROOT` | required | Root for final RAPID scene results |
-| `PREPROCESS_ROOT` | `<OUTPUT_ROOT>/<scene>/preprocessing` | Optional separate root for per-scene Gamma0 and preprocessing data |
-| `DOWNLOAD_S1` | `true` | Download by exact product name or use local inputs |
-| `INPUT_ROOT` | none | Required only when `DOWNLOAD_S1=false` |
-| `CDSE_USERNAME`, `CDSE_PASSWORD` | none | Required only for automatic S1 download |
-| `DESERT_MASK_VRT` | none | Fixed global desert-mask input |
-| `S1PRO_ENV` | `s1pro` | Download and mask-generation Conda environment |
-| `RAPID_ENV` | `RAPID_python` | Flood-processing Conda environment |
-| `GENERATE_MASKS` | `true` | Generate snow/cloud, LIA, and desert inputs |
-| `PREPROCESS_GAMMA` | `true` | Pre-normalize local Gamma0; local mode only |
-| `ORBIT_DIRECTION` | automatic | Optional `ASCENDING`/`DESCENDING` LIA fallback |
+| Linux, Bash, conda (Miniconda / Miniforge) | everything | Tested on a Slurm HPC cluster |
+| ESA SNAP 12 with the Sentinel-1 Toolbox (`gpt` on `PATH`) | download mode | Preprocessing of the downloaded scene |
+| Copernicus Data Space (CDSE) account | download mode | Free: https://dataspace.copernicus.eu |
+| Global desert mask raster (VRT) | desert step | Available from the RAPID team (contact below); without it the desert step is skipped |
+| Internet access | everything | Ancillary data are downloaded on the fly (WorldCover, JRC water occurrence, Copernicus DEM, Sentinel-2, GFS / ERA5) |
+| NASA Earthdata account with ASF HyP3 credits | coherence step only | Free account: https://urs.earthdata.nasa.gov |
 
-Automatic download is the default. It needs no `INPUT_ROOT`; provide
-Copernicus credentials through environment variables:
+Computing resources, from our tests: one scene takes 1.5 to 2 hours with 16 CPU cores
+and 120 GB of memory, and about 3 to 5 GB of disk (see [Disk space](#6-disk-space-and-reruns)).
+
+
+## 2. Installation
 
 ```bash
-DOWNLOAD_S1=true \
-CDSE_USERNAME='username' \
-CDSE_PASSWORD='password' \
-OUTPUT_ROOT=/path/to/results \
-DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
-bash run_scenes.sh S1_PRODUCT_1 S1_PRODUCT_2
+git clone <this repository> RAPID-2.0-Python
+cd RAPID-2.0-Python
+
+conda env create -f requirements.yml          # environment "RAPID_python" (RAPID itself)
+conda env create -f S1_download/s1pro.yml     # environment "s1pro" (download, preprocessing, post-process)
 ```
 
-Downloaded S1 data, preprocessing products, normalized Gamma0, and mask intermediates
-are written under `<OUTPUT_ROOT>/<S1_PRODUCT>/preprocessing/` by default. Set
-`PREPROCESS_ROOT=/path/to/preprocessed-data` to place them under
-`<PREPROCESS_ROOT>/<S1_PRODUCT>/` instead, while final RAPID products remain
-under `OUTPUT_ROOT`. After the
-scene completes successfully, the downloaded ZIP and disposable preprocessing products
-are removed; failed-scene intermediates are retained for diagnosis.
+**ESA SNAP** (only for download mode):
 
-For existing local scenes, set `DOWNLOAD_S1=false`. Each read-only input folder
-must contain `Gamma0_VV.tif`, `Gamma0_VH.tif`, and
-`incidenceAngleFromEllipsoid.tif` (names can be overridden with environment
-variables). Generated data is written under the corresponding output scene's
-`preprocessing/` directory, or under `<PREPROCESS_ROOT>/<S1_PRODUCT>/` when
-that variable is set. `OUTPUT_ROOT` and `PREPROCESS_ROOT` must not be the local
-input directory or one of its subdirectories:
+1. Download the SNAP 12 installer for Linux from https://step.esa.int/main/download/snap-download/
+   and install it with the Sentinel-1 Toolbox.
+2. Put SNAP's `bin` folder on your `PATH`, e.g. in `~/.bashrc`:
+   `export PATH=/path/to/esa-snap/bin:$PATH`
+3. Check: `gpt -h` prints the SNAP Graph Processing Tool help.
+
+**Accounts**: export the CDSE login in the shell (never write it into a file that is
+tracked by git):
 
 ```bash
-DOWNLOAD_S1=false \
-INPUT_ROOT=/path/to/scenes \
-OUTPUT_ROOT=/path/to/results \
-DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
-bash run_scenes.sh S1_PRODUCT_1 S1_PRODUCT_2
+export CDSE_USERNAME=your_cdse_user
+export CDSE_PASSWORD=your_cdse_password
 ```
 
-To skip the separate normalization output and let RAPID normalize the raw
-Gamma0 inputs internally with `--inc_angle_path`, use:
-
-```bash
-PREPROCESS_GAMMA=false \
-DOWNLOAD_S1=false \
-INPUT_ROOT=/path/to/scenes \
-OUTPUT_ROOT=/path/to/results \
-bash run_scenes.sh S1_PRODUCT_1 S1_PRODUCT_2
-```
-
-Do not supply an incidence-angle normalization input for Gamma0 rasters that
-have already been normalized. When `GENERATE_MASKS=false`, existing masks
-named `<S1_PRODUCT>_LIA.tif`, `<S1_PRODUCT>_ice.tif`,
-`<S1_PRODUCT>_cloud.tif`, and `<S1_PRODUCT>_desert.tif` are read without being
-modified and passed to RAPID when present.
-
-By default, the runner regenerates snow/cloud and binary LIA masks before
-RAPID. Set `GENERATE_MASKS=false` to reuse existing masks. Snow is set when any
-valid Sentinel-2 observation day in the preceding 15-day window sees snow or
-ice. Cloud is set only when every valid observation on every observed day is
-cloud or cloud shadow. Pixels without a valid observation are nodata (255).
-The cloud mask is aligned and retained by RAPID as a reference but is not used
-for exclusion.
-
-Set `DESERT_MASK_VRT` to the fixed global desert-mask input when masks are
-generated. RAPID intersects the clipped desert mask with ESA WorldCover class
-60 (bare/sparse vegetation), uses only that effective mask for exclusion, and
-saves the four aligned uint8 masks, plus the land-cover and water-occurrence
-layers used by morphology (for checking detections), under each result scene:
+For the coherence step only, add your Earthdata login to `~/.netrc` (or export an
+Earthdata token as `EARTHDATA_TOKEN`):
 
 ```text
-<OUTPUT_ROOT>/<S1_PRODUCT>/masks/
-├── <S1_PRODUCT>_ice.tif
-├── <S1_PRODUCT>_cloud.tif
-├── <S1_PRODUCT>_LIA.tif
-├── <S1_PRODUCT>_desert.tif
-├── <S1_PRODUCT>_LCC.tif
-└── <S1_PRODUCT>_occurrence.tif
+machine urs.earthdata.nasa.gov login <earthdata_user> password <earthdata_password>
 ```
 
-Mask values are `0` (false), `1` (true), and `255` (nodata). `_LCC.tif` holds
-ESA WorldCover class codes and `_occurrence.tif` the JRC water occurrence
-(0-100), both with `255` as nodata. The saved desert mask is the effective
-WorldCover intersection, not the full input desert layer.
-Generated normalized Gamma0 and pre-RAPID masks are kept under
-`<OUTPUT_ROOT>/<S1_PRODUCT>/preprocessing/`, or the configured
-`<PREPROCESS_ROOT>/<S1_PRODUCT>/`; user-provided input files are never
-overwritten or deleted.
+(`chmod 600 ~/.netrc`.)
+
+**Optional local copies** of ancillary data, to avoid repeated downloads:
+
+| Variable | Content |
+|---|---|
+| `RAPID_GSW_DIR` | JRC Global Surface Water occurrence tiles `occurrence_<lon>_<lat>v1_4_2021.tif` |
+| `RAPID_WORLDCOVER_DIR` | ESA WorldCover tiles `ESA_WorldCover_10m_*_<tile>_Map.tif` |
+| `RAPID_OCEAN_SHP` | Ocean polygon shapefile (default: Natural Earth 10 m, downloaded) |
 
 
-## Main Output
-1. `TempPol_VV/Cat_init_VV.tif`: Result of classification of the VV polarization.
-2. `TempPol_VH/Cat_init_VH.tif`: Result of classification of the VH polarization.
-3. `Morph/Morph_final.tif`: Final result after the morphological process
-4. Quicklook: drawn at the end of the chain by `Post_masks/apply_masks.py --vv Gamma0_VV.tif` (or `python Quick_look.py <map.tif> <Gamma0_VV.tif> <out.png>`): `<prefix>_quicklook.png` with three panels: Gamma0 VV (dB) | VV + water (classes 1-5) | VV + all classes (snow/ice 100/106/116, desert 200 and cloud 250 each in one colour). RAPID.py itself no longer writes a quicklook.
+## 3. Running RAPID
 
-Optional snow and desert/beach revision of `Morph_final.tif` (S2 latest-clear snow mask, GFS/DEM snow gate, Sentinel-1 coherence for the desert mask): see [`Post_masks/README.md`](Post_masks/README.md).
+### Quick start (recommended: give the scene name)
+
+```bash
+export CDSE_USERNAME=...  CDSE_PASSWORD=...
+OUTPUT_ROOT=/path/to/results \
+DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
+bash run_scenes.sh S1A_IW_GRDH_1SDV_20220501T001528_20220501T001603_043010_05229E_121A
+```
+
+Several scene names can be given; they are processed one after another, and a failed
+scene is reported without stopping the others. Each scene gets its own folder
+`OUTPUT_ROOT/<S1_NAME>/`, and the final map is `result/<S1_NAME>_result.tif`.
+
+For each scene, `run_scenes.sh` runs four stages:
+
+| Stage | What happens | Folder |
+|---|---|---|
+| input | Download from CDSE and preprocessing with SNAP (or your own tifs), terrain-shadow mask | `input/` |
+| rapid | Water and flood classification | `rapid/` |
+| post | Snow / ice, desert and shape checks on the RAPID map; quicklook | `post/`, `result/` |
+| coherence (off by default) | Coherence-based refinement, see below | `coherence/`, `result/` |
+
+### Using your own SAR tifs
+
+We recommend giving the Sentinel-1 product name and letting RAPID download and
+preprocess the scene with its SNAP chain: we have seen different flood maps from
+Gamma0 produced by different preprocessing chains, and RAPID was tuned on this chain.
+Your own Gamma0 tifs are accepted as well:
+
+```bash
+DOWNLOAD_S1=false INPUT_ROOT=/path/to/my_scenes \
+OUTPUT_ROOT=/path/to/results DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
+bash run_scenes.sh S1A_IW_GRDH_1SDV_..._121A
+```
+
+with the files in one folder per scene, named by the S1 product name:
+
+```text
+/path/to/my_scenes/S1A_IW_GRDH_1SDV_..._121A/
+├── Gamma0_VV.tif                       linear Gamma0 power (not dB, not amplitude)
+├── Gamma0_VH.tif
+└── incidenceAngleFromEllipsoid.tif     optional: ellipsoid incidence angle (degrees)
+```
+
+- The S1 product name is still required: the snow step needs the acquisition time,
+  and the coherence step finds the scene by name.
+- Other file names: set `VV_NAME`, `VH_NAME`, `INC_ANGLE_NAME`.
+- RAPID never writes into `INPUT_ROOT`; `OUTPUT_ROOT` must not be inside it.
+
+**Normalization.** RAPID expects Gamma0 normalized by the ellipsoid incidence angle
+(`Gamma0 / cos(incidence angle)`). The SNAP chain always does this. For your own tifs:
+
+- With `incidenceAngleFromEllipsoid.tif`: VV and VH are normalized into
+  `<S1_NAME>/input/`, and the terrain-shadow (LIA) mask is computed (a Copernicus DEM is
+  downloaded for it).
+- Without it: VV and VH are assumed to be normalized already and are used as they are;
+  RAPID runs without the terrain-shadow mask.
+
+Normalization is proven correct in theory and in practice, so provide the incidence
+angle when you have it. RAPID still runs and gives usable results without
+normalization in most cases.
+
+### Running on a Slurm cluster
+
+`submit_script.sh` is a ready-to-edit `sbatch` script: set the two site paths
+(repository, conda), `OUTPUT_ROOT`, `DESERT_MASK_VRT` and the scene list, export the CDSE
+login in your shell, then `sbatch submit_script.sh`.
+
+### Options
+
+All options are environment variables, set before `bash run_scenes.sh`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OUTPUT_ROOT` | required | Results, one folder per scene |
+| `DESERT_MASK_VRT` | none | Global desert raster; unset = desert step skipped (a warning is printed) |
+| `DOWNLOAD_S1` | `true` | `true`: download from CDSE + SNAP; `false`: your own tifs in `INPUT_ROOT` |
+| `CDSE_USERNAME`, `CDSE_PASSWORD` | none | CDSE login, required when `DOWNLOAD_S1=true` |
+| `INPUT_ROOT` | none | Folder with your tifs, required when `DOWNLOAD_S1=false` |
+| `VV_NAME`, `VH_NAME`, `INC_ANGLE_NAME` | `Gamma0_VV.tif`, `Gamma0_VH.tif`, `incidenceAngleFromEllipsoid.tif` | File names inside `INPUT_ROOT/<S1_NAME>/` |
+| `ORBIT_DIRECTION` | automatic | `ASCENDING` / `DESCENDING`; only used if the orbit cannot be read from the product or catalogue |
+| `COHERENCE` | `false` | `true`: run the coherence step after all scenes (Earthdata account with HyP3 credits needed) |
+| `SNOW_MODEL` | `auto` | Weather model for the snow step: `auto` (ERA5 when available, else GFS) or `gfs` |
+| `S1PRO_ENV`, `RAPID_ENV` | `s1pro`, `RAPID_python` | Names of the two conda environments |
+| `RAPID_SCRATCH_ROOT` | `$SLURM_TMPDIR` or `/tmp` | Temporary files |
+| `SNAP_THREADS`, `SNAP_HEAP` | SNAP defaults | Limit SNAP's threads and Java memory, e.g. `16` and `40G` |
+
+Coherence step only (`COHERENCE=true` or `run_coherence.sh`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LOOKBACK_DAYS` | `40` | How far back to look for the two earlier Sentinel-1 acquisitions |
+| `POLL_MINUTES` | `15` | How often to check whether the HyP3 jobs are done |
+| `MAX_WAIT_HOURS` | `24` | Give up waiting after this; the scene is then finished without the missing coherence |
+
+### Snow step: real-time and research versions
+
+Whether snow or ice is physically possible is decided from a weather model. NOAA GFS
+is available within hours (real time); ECMWF ERA5 is about 6 days behind but describes
+lake ice better. With `SNOW_MODEL=auto`, RAPID uses ERA5 when it already covers the
+scene time and GFS otherwise; the log says `PRODUCT realtime` (GFS) or
+`PRODUCT research` (ERA5). In our tests the two differ mainly on frozen lakes, which GFS
+can label as open water; flood pixels change little. To upgrade a real-time result once
+ERA5 is available, delete the scene's `post/` and `result/` folders and run
+`run_scenes.sh` again (only the post stage is rerun, which takes minutes).
+
+
+## 4. Coherence step (optional, off by default)
+
+Dry sand can look like water in SAR images. Without coherence, flood pixels inside the
+desert mask are therefore not removed but marked **200 (undetermined)**. The
+coherence step uses Sentinel-1 interferometric coherence (how much the ground surface
+changed between acquisitions) to decide them: dry (0), flood (kept), or still 200. It
+also removes flood patches whose surface clearly did not change.
+
+It is off by default because it needs an Earthdata account with ASF HyP3 credits, and it
+waits for HyP3 to process the jobs (usually 1 to 3 hours). It only does work for scenes
+that have flood inside the desert mask; for those, it submits one HyP3 job per Sentinel-1
+burst and image pair (8 to 78 jobs per scene in our tests, median 52). Jobs whose
+products are already on disk are never submitted again.
+
+Turn it on for the whole run:
+
+```bash
+COHERENCE=true OUTPUT_ROOT=/path/to/results DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
+bash run_scenes.sh S1_NAME_1 S1_NAME_2
+```
+
+or run it later on scenes already processed (same `OUTPUT_ROOT` and `DESERT_MASK_VRT`):
+
+```bash
+OUTPUT_ROOT=/path/to/results DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
+bash run_coherence.sh S1_NAME_1 S1_NAME_2
+```
+
+The real-time result is kept; the coherence result is written next to it as
+`result/<S1_NAME>_coh_result.tif`.
+
+
+## 5. Output
+
+```text
+OUTPUT_ROOT/<S1_NAME>/
+├── input/        Gamma0_VV.tif, Gamma0_VH.tif (normalized), <S1_NAME>_LIA.tif
+│                 (only when downloaded or normalized by RAPID)
+├── rapid/        Morph_no_coh.tif (RAPID map before the post-process), WorldCover,
+│                 water-occurrence and terrain-shadow masks, TempPol_VV/, TempPol_VH/
+├── post/         snow-possible map, Sentinel-2 snow map, desert mask of the scene
+├── coherence/    only with the coherence step: coherence rasters and HyP3 products
+├── result/       <S1_NAME>_result.tif, <S1_NAME>_quicklook.png
+│                 <S1_NAME>_coh_result.tif, <S1_NAME>_coh_quicklook.png (coherence step)
+└── logs/         download.log, rapid.log, post.log, coherence.log, inputs.txt
+```
+
+Classes of `<S1_NAME>_result.tif` and `<S1_NAME>_coh_result.tif`:
+
+| Value | Meaning |
+|---|---|
+| 0 | not water |
+| 1 | permanent water |
+| 2-5 | flood, from most (2) to least (5) reliable |
+| 100 | snow / ice: Sentinel-2 saw snow 1-5 days before the SAR image |
+| 106 | likely snow: snow possible, Sentinel-2 saw snow, but 6-15 days before |
+| 116 | possible snow: snow possible, Sentinel-2 saw no snow, but 6-15 days before |
+| 200 | undetermined: flood inside the desert mask, not confirmed by coherence (always 200 without the coherence step) |
+| 250 | water where snow could not be checked: Sentinel-2 was cloudy on every day |
+| 255 | no data |
+
+The quicklook has three panels: SAR image (VV, dB) | water (classes 1-5) on the image |
+all classes on the image. More on the post-process rules:
+[`Post_masks/README.md`](Post_masks/README.md).
+
+
+## 6. Disk space and reruns
+
+Each stage is skipped when its outputs already exist, so an interrupted run can simply
+be started again with the same command. To redo a stage, delete its folder and rerun:
+`rapid/` (needs `input/`), `post/` and `result/` (need `rapid/`), `coherence/`.
+
+Everything a rerun can use is kept by default. If you do not need reruns, these can be
+deleted:
+
+| Folder / file | Size per scene | Used for |
+|---|---|---|
+| `input/Gamma0_VV.tif`, `Gamma0_VH.tif` | 1-2 GB each | rerunning RAPID; quicklooks of the coherence step |
+| `rapid/TempPol_VV/`, `TempPol_VH/` | 0.1-1.5 GB each | a fast rerun of the last RAPID step |
+| `coherence/hyp3/` | 0.1-1.3 GB (only the coherence rasters are kept) | rerunning the coherence step without new HyP3 jobs (credits) |
+| `coherence/<S1_NAME>_coh.tif` | up to 2 GB | rerunning the coherence result quickly |
+
+When a stage fails, the scene is listed under `Failed scenes` with the stage name; the
+reason is in `OUTPUT_ROOT/<S1_NAME>/logs/<stage>.log`.
+
+
+## 7. Running RAPID.py alone (advanced)
+
+`run_scenes.sh` is the supported way to run RAPID. The classification alone can be run
+on prepared inputs:
+
+```bash
+conda activate RAPID_python
+python -u RAPID.py <Gamma0_VV.tif> <Gamma0_VH.tif> <OUTPUT_ROOT> --granules <S1_NAME> \
+    [--LIA_path <S1_NAME>_LIA.tif] [--inc_angle_path <ellipsoid_incidence_angle.tif>] [--scratch_dir DIR]
+```
+
+- The inputs are linear Gamma0 power: co-polarization (VV or HH) first, then
+  cross-polarization (VH or HV).
+- `--inc_angle_path` makes RAPID normalize the inputs itself; leave it out for inputs
+  that are already normalized.
+- `--LIA_path` is the binary terrain-shadow mask written by the input stage (1 = excluded).
+- Output: `OUTPUT_ROOT/<S1_NAME>/rapid/Morph_no_coh.tif` (classes 0-5, no post-process).
+  The post-process is `Post_masks/apply_masks.py` (see its README).
+- `RAPID.py config.json` reads the same options from a JSON file.
 
 
 ## Reference
-1. Xinyi Shen, et al. (2019), Nearreal-time non-obstructed flood inundation mapping using synthetic aperture radar. Remote Sens. Environ., 221, 302–315, https://doi.org/10.1016/j.rse.2018.11.008.
+1. Xinyi Shen, et al. (2019), Near-real-time non-obstructed flood inundation mapping using synthetic aperture radar. Remote Sens. Environ., 221, 302–315, https://doi.org/10.1016/j.rse.2018.11.008.
 2. Qing Yang, et al. (2021), A high-resolution flood inundation archive (2016–the present) from sentinel-1 SAR imagery over CONUS. Bull. Amer. Meteor. Soc., 102, E1064–E1079, https://doi.org/10.1175/BAMS-D-19-0319.1.
 
 ## Contact
-Maopu Xu`maopuxu@uwm.edu`
+Maopu Xu `maopuxu@uwm.edu`

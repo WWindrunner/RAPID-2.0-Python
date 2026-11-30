@@ -1,30 +1,48 @@
-"""Relabel RAPID flood pixels with the desert mask (S1 coherence), remove coherent flood
-patches (S1 coherence), then label snow (S2) on the water that is left.
+"""Post-process of a RAPID result: desert mask (S1 coherence when available), coherent flood
+patches (S1 coherence), whole-object compactness, then snow (S2) on the water that is left.
 
-  python apply_masks.py <Morph_final.tif> <out_prefix> [--desert MASK|wc60 --coh COH.tif]
-                        [--snow SNOW.tif] [--snow-possible POSSIBLE.tif]
+  python apply_masks.py <Morph_no_coh.tif> <OUT_RESULT.tif> [--desert VRT|wc60 [--coh COH.tif]]
+                        [--snow SNOW.tif] [--snow-possible POSSIBLE.tif] [--vv Gamma0_VV.tif]
+                        [--desert-out DESERT.tif] [--desert-corrected-out DESERT_CORR.tif]
+                        [--quicklook PNG] [--quicklook-title TITLE]
                         [--no-coh-patch] [--coh-patch-th 0.75] [--coh-patch-min-km2 0.1]
-                        [--coh-patch-min-cover 0.5] [--coh-patch-pct 25]
-                        [--coh-patch-classes 2,3,4,5] [--vv Gamma0_VV.tif]
+                        [--coh-patch-min-cover 0.5] [--coh-patch-pct 25] [--coh-patch-classes 2,3,4,5]
+                        [--post-compactness 0,1.2,1.6,2.0,2.4] [--no-post-compactness]
+
+run_scenes.sh calls it without --coh (real-time result: result/<S1_NAME>_result.tif);
+run_coherence.sh calls it again on the same Morph_no_coh.tif with --coh
+(result/<S1_NAME>_coh_result.tif). With --vv the quicklook goes next to OUT_RESULT
+(<S1_NAME>_result.tif -> <S1_NAME>_quicklook.png, _coh_result.tif -> _coh_quicklook.png).
 
 Desert changes flood pixels (classes 2-5) only; snow changes non-ocean water pixels
 (permanent water 1 and flood 2-5). The LIA/shadow exclusion is untouched.
 
-Desert: like RAPID (Load_Data.py), desert raster > 0 (nearest onto the grid)
-AND ESA WorldCover class 60 (local tiles from --worldcover-dir or
-RAPID_WORLDCOVER_DIR, missing tiles from the 2021 v200 download; else the 2020 v100
-download); "wc60" uses class 60 alone as a
-stand-in,
-decided by S1 coherence alone (coh_loss.py output: baseline, event, loss):
+Desert: desert raster > 0 (nearest onto the grid) AND ESA WorldCover class 60 (local
+tiles from --worldcover-dir or RAPID_WORLDCOVER_DIR, missing tiles from the 2021 v200
+download; else the 2020 v100 download); "wc60" uses class 60 alone as a stand-in.
+Decided by S1 coherence alone (coh_loss.py output: baseline, event, loss):
     event > TH_LOW                  -> 0
     event <= TH_LOW, loss >= TH_D   -> flood class kept
     otherwise, incl. no coherence   -> 200 undetermined
+Without --coh (real-time result) every flood pixel in the desert mask is 200.
+Coherent patches (only with --coh; right after desert, BEFORE snow; unless --no-coh-patch):
+coherence decides first, so a patch it removes never gets a snow label. Pixels
+of --coh-patch-classes (default flood 2-5; desert-undetermined 200 is not removed) are grouped
+into 8-connected patches; permanent water and non-water separate patches and are never changed.
+A patch is set to 0 (dry) only if
+    percentile --coh-patch-pct (default 25) of its event coherence > --coh-patch-th (default 0.75)
+    AND at least --coh-patch-min-cover of its pixels have coherence
+    AND its area >= --coh-patch-min-km2 (default 0.1; coherence is coarser than the RAPID grid).
+Patches without enough coherence are kept. Strict by design: it only deletes.
+Whole-object compactness (always, unless --no-post-compactness): the RAPID morph check
+repeated on what the desert / coherence steps left, same score and thresholds (objects =
+8-connected water of classes 1-5, judged by their most reliable class; only 2-5 removed).
 Snow (snow_latest_clear.py output: band 1 snow / age, band 2 age of the latest clear
 view), decided by S2. Only a clear S2 view 1-5 days back (1 = S1 day) is affirmative:
     snow on it                -> 100   (permanent water and flood)
     no snow on it             -> flood label kept
-Older or missing evidence, on permanent water and flood (classes 1-5 left by the desert and
-coherence steps) and only where --snow-possible says snow or ice is possible (GFS / ERA5 + DEM):
+Older or missing evidence, on permanent water and flood (classes 1-5 left by the steps above)
+and only where --snow-possible says snow or ice is possible (GFS / ERA5 + DEM):
     snow, view 6-15 days old  -> 106   (affirmative snow: snow seen, view may be outdated)
     no snow, view 6-15 old    -> 116   (plausible snow: no snow seen, snow may have fallen since)
 And on permanent water and flood:
@@ -34,24 +52,17 @@ step never touches it. With --snow-possible (snow_possible.py output: 2 m
 temperature on the DEM, model snow depth and lake / sea ice at the S1 time),
 snow labels go only where snow or ice is physically possible; a scene where it is possible
 nowhere needs no S2 snow mask at all (--snow may then be left out).
-Coherent patches (right after desert, BEFORE snow; whenever --coh is given, unless --no-coh-patch):
-coherence decides first, so a patch it removes never gets a snow label. Pixels
-of --coh-patch-classes (default flood 2-5; desert-undetermined 200 is not removed) are grouped into
-8-connected patches; permanent water and non-water separate patches and are never changed. A patch is set to 0 (dry) only if
-    percentile --coh-patch-pct (default 25) of its event coherence > --coh-patch-th (default 0.75)
-    AND at least --coh-patch-min-cover of its pixels have coherence
-    AND its area >= --coh-patch-min-km2 (default 0.1; coherence is coarser than the RAPID grid).
-Then the whole-object compactness check (classes 2-5), then snow on the flood that is left.
-Patches without enough coherence are kept. Strict by design: it only deletes.
 """
 import argparse
 import os
+import re
 import urllib.request
 import zipfile
 
 import numpy as np
 import rasterio
 from osgeo import gdal
+from scipy import ndimage
 
 gdal.UseExceptions()
 TH_LOW, TH_D = 0.5, 0.25
@@ -67,10 +78,14 @@ WC_URL_2021 = ("/vsicurl/https://esa-worldcover.s3.eu-central-1.amazonaws.com/"
                "v200/2021/map/ESA_WorldCover_10m_2021_v200_{}_Map.tif")
 
 parser = argparse.ArgumentParser()
-parser.add_argument("morph")
-parser.add_argument("prefix")
-parser.add_argument("--desert")
-parser.add_argument("--coh")
+parser.add_argument("morph", help="RAPID result, <S1_NAME>/rapid/Morph_no_coh.tif")
+parser.add_argument("out", help="output result tif, e.g. <S1_NAME>/result/<S1_NAME>_result.tif")
+parser.add_argument("--desert", help="desert raster (VRT) or wc60")
+parser.add_argument("--coh", help="coh_loss.py output; without it desert flood -> 200")
+parser.add_argument("--desert-out", help="write the desert mask used (1 desert, 0 not, 255 nodata)")
+parser.add_argument("--desert-corrected-out",
+                    help="desert mask after coherence (1 desert, 0 not desert incl. flood confirmed "
+                         "by coherence, 200 undetermined, 255 nodata)")
 parser.add_argument("--snow")
 parser.add_argument("--ocean", help="ocean polygons; default Natural Earth 10m, "
                     "downloaded once to ~/.cache/rapid")
@@ -88,27 +103,27 @@ parser.add_argument("--coh-patch-min-km2", type=float, default=0.1,
                     help="only patches at least this large are removed (default 0.1 km2)")
 parser.add_argument("--post-compactness", default="0,1.2,1.6,2.0,2.4",
                     help="compactness thresholds of classes 1-5 for the whole-object check after the "
-                         "coherent-patch rule (default as RAPID morph); only classes 2-5 are removed")
+                         "desert / coherence steps (default as RAPID morph); only classes 2-5 are removed")
 parser.add_argument("--no-post-compactness", action="store_true",
-                    help="skip the compactness check after the coherent-patch rule")
+                    help="skip the whole-object compactness check")
 parser.add_argument("--coh-patch-min-cover", type=float, default=0.5,
                     help="only patches with coherence on at least this fraction of their "
                          "pixels are removed (default 0.5)")
 parser.add_argument("--coh-patch-classes", default="2,3,4,5",
                     help="classes grouped into patches (default flood 2,3,4,5; 200 is never removed)")
-parser.add_argument("--vv", help="Gamma0 VV on the RAPID grid; with it, <prefix>_quicklook.png is drawn "
-                    "from the masked map at the end (Quick_look.py: VV | VV + water 1-5 | VV + all classes)")
+parser.add_argument("--vv", help="Gamma0 VV on the RAPID grid; with it, the quicklook PNG is drawn "
+                    "from the result at the end (Quick_look.py: VV | VV + water 1-5 | VV + all classes)")
+parser.add_argument("--quicklook", help="quicklook PNG (default: OUT with _result.tif -> _quicklook.png)")
 parser.add_argument("--quicklook-title", help="quicklook title (default: map file name)")
 args = parser.parse_args()
-assert args.desert or args.snow or args.snow_possible or args.coh, \
-    "give --desert and/or --snow and/or --coh"
-assert not args.desert or args.coh, "--desert needs --coh"
+assert not args.coh or args.desert, "--coh needs --desert"
 assert 0 <= args.coh_patch_pct <= 100, "--coh-patch-pct must be 0-100"
 assert 0 <= args.coh_patch_min_cover <= 1, "--coh-patch-min-cover must be 0-1"
 COH_PATCH_CLASSES = tuple(int(c) for c in args.coh_patch_classes.split(","))
 assert not set(COH_PATCH_CLASSES) & {PERMANENT, ICE, SNOW_CLOUD, 255, 0} \
     and not set(COH_PATCH_CLASSES) & {EARLY_SNOW, EARLY_CLEAR}, \
     "--coh-patch-classes may not include non-water, permanent water, snow/ice/cloud or nodata"
+os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 
 with rasterio.open(args.morph) as src:
     res = src.read(1)
@@ -117,7 +132,6 @@ with rasterio.open(args.morph) as src:
     crs_wkt, (w, s, e, n) = src.crs.to_wkt(), tuple(src.bounds)
 flood = np.isin(res, FLOOD)
 out = res.copy()
-change = np.zeros_like(res)  # see codes below
 print(f"RAPID flood px: {flood.sum()}")
 
 
@@ -181,28 +195,34 @@ if args.desert:
     if args.desert != "wc60":
         desert &= desert_raster(args.desert)
         print(f"desert raster AND WorldCover 60 px: {desert.sum()}")
-    with rasterio.open(f"{args.prefix}_desert.tif", "w", **mask_profile) as dst:
-        # 1 desert, 0 not, 255 outside the RAPID footprint
-        dst.write(np.where(res == 255, 255, desert).astype(np.uint8), 1)
-    with rasterio.open(args.coh) as src:
-        event, loss = src.read(2), src.read(3)
+    if args.desert_out:
+        with rasterio.open(args.desert_out, "w", **mask_profile) as dst:
+            # 1 desert, 0 not, 255 outside the RAPID footprint
+            dst.write(np.where(res == 255, 255, desert).astype(np.uint8), 1)
     cand = flood & desert
-    has = np.isfinite(event) & np.isfinite(loss)
-    dry = cand & has & (event > TH_LOW)
-    keep = cand & has & (event <= TH_LOW) & (loss >= TH_D)
+    if args.coh:
+        with rasterio.open(args.coh) as src:
+            event, loss = src.read(2), src.read(3)
+        has = np.isfinite(event) & np.isfinite(loss)
+        dry = cand & has & (event > TH_LOW)
+        keep = cand & has & (event <= TH_LOW) & (loss >= TH_D)
+        del event, loss
+    else:  # real-time result: no coherence, every desert flood pixel is undetermined
+        has = dry = keep = np.zeros_like(cand)
     undet = cand & ~dry & ~keep
     out[dry], out[undet] = 0, UNDETERMINED
-    change[keep], change[dry], change[undet] = 1, 2, 3
     print(f"desert: {cand.sum()} flood px in mask -> 0: {dry.sum()}, kept: {keep.sum()}, "
           f"200: {undet.sum()} (no coherence: {(undet & ~has).sum()})")
-    corrected = np.where(res == 255, 255, desert).astype(np.uint8)
-    corrected[keep], corrected[undet] = 0, UNDETERMINED
-    with rasterio.open(f"{args.prefix}_desert_corrected.tif", "w", **mask_profile) as dst:
-        # 1 desert, 0 not desert (incl. flood confirmed by coherence), 200 undetermined, 255 nodata
-        dst.write(corrected, 1)
-    del corrected
+    if args.desert_corrected_out:
+        corrected = np.where(res == 255, 255, desert).astype(np.uint8)
+        corrected[keep], corrected[undet] = 0, UNDETERMINED
+        with rasterio.open(args.desert_corrected_out, "w", **mask_profile) as dst:
+            # 1 desert, 0 not desert (incl. flood confirmed by coherence), 200 undetermined, 255 nodata
+            dst.write(corrected, 1)
+        del corrected
     flood &= ~dry
-    del desert, event, loss, cand, has, dry, keep, undet
+    del desert, cand, has, dry, keep, undet
+
 
 def patch_area_km2(labels, n_patches):
     """Area of every labelled patch, from the pixel size (geographic CRS: per row)."""
@@ -221,7 +241,6 @@ def patch_area_km2(labels, n_patches):
 
 
 if args.coh and not args.no_coh_patch:
-    from scipy import ndimage
     with rasterio.open(args.coh) as src:
         event = src.read(2)
     cand = np.isin(out, COH_PATCH_CLASSES)  # after desert, before snow: coherence decides first
@@ -262,46 +281,45 @@ if args.coh and not args.no_coh_patch:
         if (k := (removed & (out == c)).sum()):
             print(f"  class {c} -> 0: {k} px")
     out[removed] = 0
-    change[removed] = 8
     del removed, remove, stat, n_coh, size, area
 
-    if not args.no_post_compactness:
-        # Whole-object compactness after the deletion (objects = 8-connected water of classes 1-5,
-        # judged with the threshold of their most reliable class; class-1 objects are kept). Same
-        # score as RAPID morph: area / 4-connected boundary pixels. Only classes 2-5 are removed.
-        comp_th = np.asarray([float(x) for x in args.post_compactness.split(",")])
-        water = (out >= 1) & (out <= 5)
-        labels, n_obj = ndimage.label(water, structure=np.ones((3, 3), bool))
-        if n_obj:
-            area_px = np.bincount(labels.ravel(), minlength=n_obj + 1).astype(float)
-            lab_w, cls_w = labels[water], out[water].astype(np.int32)
-            min_class = np.full(n_obj + 1, 6, np.int32)
-            for c in range(5, 0, -1):
-                min_class[np.bincount(lab_w[cls_w == c], minlength=n_obj + 1) > 0] = c
-            del lab_w, cls_w
-            obj = labels > 0
-            boundary = np.zeros(labels.shape, bool)
-            boundary[0, :] |= obj[0, :]; boundary[-1, :] |= obj[-1, :]
-            boundary[:, 0] |= obj[:, 0]; boundary[:, -1] |= obj[:, -1]
-            d = labels[1:, :] != labels[:-1, :]
-            boundary[1:, :] |= obj[1:, :] & d; boundary[:-1, :] |= obj[:-1, :] & d
-            d = labels[:, 1:] != labels[:, :-1]
-            boundary[:, 1:] |= obj[:, 1:] & d; boundary[:, :-1] |= obj[:, :-1] & d
-            del d, obj
-            perim = np.bincount(labels[boundary], minlength=n_obj + 1).astype(float)
-            del boundary
-            score = np.where(perim > 0, area_px / np.maximum(perim, 1), np.inf)
-            th = np.where(min_class <= 5, comp_th[np.clip(min_class, 1, 5) - 1], 0)
-            drop = (min_class >= 2) & (min_class <= 5) & (score < th)
-            drop[0] = False
-            dropped = drop[labels]
-            del labels
-            print(f"post compactness: {n_obj} water objects, {int(drop.sum())} removed "
-                  f"({int(dropped.sum())} px, classes 2-5 only)")
-            out[dropped] = 0
-            change[dropped] = 9
-            del dropped, drop, score, th, perim, min_class, area_px
-    flood &= np.isin(out, FLOOD)  # snow only sees flood the coherence steps kept
+if not args.no_post_compactness:
+    # Whole-object compactness after the deletions (objects = 8-connected water of classes 1-5,
+    # judged with the threshold of their most reliable class; class-1 objects are kept). Same
+    # score as RAPID morph: area / 4-connected boundary pixels. Only classes 2-5 are removed.
+    comp_th = np.asarray([float(x) for x in args.post_compactness.split(",")])
+    water = (out >= 1) & (out <= 5)
+    labels, n_obj = ndimage.label(water, structure=np.ones((3, 3), bool))
+    if n_obj:
+        area_px = np.bincount(labels.ravel(), minlength=n_obj + 1).astype(float)
+        lab_w, cls_w = labels[water], out[water].astype(np.int32)
+        min_class = np.full(n_obj + 1, 6, np.int32)
+        for c in range(5, 0, -1):
+            min_class[np.bincount(lab_w[cls_w == c], minlength=n_obj + 1) > 0] = c
+        del lab_w, cls_w
+        obj = labels > 0
+        boundary = np.zeros(labels.shape, bool)
+        boundary[0, :] |= obj[0, :]; boundary[-1, :] |= obj[-1, :]
+        boundary[:, 0] |= obj[:, 0]; boundary[:, -1] |= obj[:, -1]
+        d = labels[1:, :] != labels[:-1, :]
+        boundary[1:, :] |= obj[1:, :] & d; boundary[:-1, :] |= obj[:-1, :] & d
+        d = labels[:, 1:] != labels[:, :-1]
+        boundary[:, 1:] |= obj[:, 1:] & d; boundary[:, :-1] |= obj[:, :-1] & d
+        del d, obj
+        perim = np.bincount(labels[boundary], minlength=n_obj + 1).astype(float)
+        del boundary
+        score = np.where(perim > 0, area_px / np.maximum(perim, 1), np.inf)
+        th = np.where(min_class <= 5, comp_th[np.clip(min_class, 1, 5) - 1], 0)
+        drop = (min_class >= 2) & (min_class <= 5) & (score < th)
+        drop[0] = False
+        dropped = drop[labels]
+        del labels
+        print(f"post compactness: {n_obj} water objects, {int(drop.sum())} removed "
+              f"({int(dropped.sum())} px, classes 2-5 only)")
+        out[dropped] = 0
+        del dropped, drop, score, th, perim, min_class, area_px
+    del water
+flood &= np.isin(out, FLOOD)  # snow only sees flood the desert / coherence / compactness steps kept
 
 
 possible = None
@@ -339,30 +357,24 @@ if args.snow:
     out[early_snow] = EARLY_SNOW
     out[early_clear] = EARLY_CLEAR
     out[cloud] = SNOW_CLOUD
-    change[recent], change[early_snow], change[cloud], change[early_clear] = 4, 5, 6, 7
     print(f"snow: -> 100: {recent.sum()}, -> 106: {early_snow.sum()}, "
           f"-> 116: {early_clear.sum()}, -> 250: {cloud.sum()}")
 
 
-change[res == 255] = 255
 profile.update(compress="deflate", tiled=True, blockxsize=256, blockysize=256)
-with rasterio.open(f"{args.prefix}_Morph_masked.tif", "w", **profile) as dst:
+with rasterio.open(args.out, "w", **profile) as dst:
     dst.write(out, 1)
-with rasterio.open(f"{args.prefix}_mask_change.tif", "w", **profile) as dst:
-    # 0 unchanged; desert: 1 kept flood, 2 -> 0, 3 -> 200; snow: 4 -> 100, 5 -> 106, 6 -> 250, 7 -> 116;
-    # 8 coherent patch -> 0; 9 removed by compactness after the coherent-patch rule
-    dst.write(change, 1)
 u, c = np.unique(out, return_counts=True)
 print("output classes:", dict(zip(u.tolist(), c.tolist())))
-print(f"-> {args.prefix}_Morph_masked.tif, {args.prefix}_mask_change.tif")
+print(f"-> {args.out}")
 
 if args.vv:
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from Quick_look import quicklook
+    png = args.quicklook or re.sub(r"(_result)?\.tif$", "_quicklook.png", args.out)
     try:
-        quicklook(f"{args.prefix}_Morph_masked.tif", args.vv, f"{args.prefix}_quicklook.png",
-                  title=args.quicklook_title)
+        quicklook(args.out, args.vv, png, title=args.quicklook_title)
     except Exception as e:  # a failed PNG must not fail the masking
         print(f"[quicklook] failed: {e}", flush=True)
 else:

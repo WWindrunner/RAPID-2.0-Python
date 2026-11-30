@@ -1,113 +1,55 @@
-# Sentinel-1 Download and Processing
+# Sentinel-1 download, preprocessing and post-process inputs
 
-This project downloads specified Sentinel-1 GRD products and generates the
-SAR and ancillary raster products used by the downstream workflow.
-
-## Processing workflow
-
-For each Sentinel-1 product name, the workflow runs the following steps:
-
-1. `Sentinel_1_specific_name_download_process.py`
-   - Searches for and downloads the Sentinel-1 GRD product from Copernicus
-     Data Space.
-   - Uses pyroSAR to process VV and VH backscatter.
-   - Produces the incidence-angle rasters required by the next step.
-2. `Desert_mask.py`
-   - Clips and reprojects the external global desert-mask VRT to the
-     Sentinel-1 grid.
-   - Preserves the mask classes using nearest-neighbour resampling.
-   - Produces an intermediate scene clip; RAPID intersects it with WorldCover
-     bare/sparse vegetation and saves only the effective exclusion mask.
-3. `cal_LIA.py`
-   - Downloads Copernicus DEM tiles from Microsoft Planetary Computer.
-   - Resolves orbit direction from a manifest, ZIP, public catalogue query, or
-     explicit fallback argument.
-   - Writes a uint8 mask with 1 where LIA is greater than 50 degrees.
-4. `Snow_detect.py`
-   - Searches for Sentinel-2 L2A products from the 15 days before the
-     Sentinel-1 acquisition.
-   - Gets the date from the S1 name and the extent from the local Gamma0, so
-     the original S1 ZIP is not required.
-   - Uses the SCL downloads once to generate both snow/ice and persistent-cloud
-     masks on the Sentinel-1 grid.
-
-The repository-level multi-scene runner controls stage ordering. Temporary
-ZIP, DEM, preprocessing, and Sentinel-2 files should only be cleaned after the relevant
-scene succeeds; failed-scene intermediates are retained for inspection or
-retry.
-
-## Environment
-
-The current Conda environment was exported to `s1pro.yml`:
+Scripts called by `../run_scenes.sh` and `../run_coherence.sh`. They can also be run
+by hand, one scene at a time. Environment: `s1pro.yml` (ESA SNAP with `gpt` must be
+installed separately and be on `PATH`):
 
 ```bash
 conda env create -f s1pro.yml
 conda activate s1pro
 ```
 
-Copernicus Data Space credentials are only required when Sentinel-1 download
-is enabled. Set `CDSE_USERNAME` and `CDSE_PASSWORD`; existing local Gamma0 and
-incidence-angle inputs do not need credentials.
+## Input stage (`run_scenes.sh`)
 
-## Running the utilities
-
-These utilities are part of the RAPID repository. Use the repository-level
-`run_scenes.sh` for ordered multi-scene processing. Sentinel-1 downloading is
-optional; when it is needed, the individual stages can be run manually:
+| Script | What it does |
+|---|---|
+| `Sentinel_1_specific_name_download_process.py` | Finds the GRD product on Copernicus Data Space by name, downloads it and processes it with SNAP (pyroSAR; Copernicus 30 m DEM): `Gamma0_VV.tif`, `Gamma0_VH.tif` (normalized by the ellipsoid incidence angle), incidence angles, DEM. Credentials from `CDSE_USERNAME` / `CDSE_PASSWORD`. |
+| `cal_LIA.py` | Binary LIA mask `<S1_NAME>_LIA.tif` (1 where the local incidence angle is above 50 degrees: terrain shadow / layover). Uses the SNAP DEM next to the incidence angle, else downloads Copernicus DEM tiles (Planetary Computer). Orbit direction from the manifest / ZIP, the catalogue, or `--orbit-direction`. |
+| `normalize_gamma0.py` | For your own unnormalized Gamma0: `Gamma0 / cos(ellipsoid incidence angle)` into a new folder. |
 
 ```bash
-CDSE_USERNAME=... CDSE_PASSWORD=... \
-python Sentinel_1_specific_name_download_process.py \
-  <S1_PRODUCT_NAME> <EXACT_WRITABLE_WORK_DIR>
-python Desert_mask.py <REFERENCE_GAMMA0> <DESERT_MASK_VRT> <OUTPUT_TIF>
-python cal_LIA.py <S1_PRODUCT_NAME> <WRITABLE_WORK_DIR> \
-  --incidence-angle <ELLIPSOID_INCIDENCE_ANGLE> \
-  --metadata-dir <READ_ONLY_S1_SCENE_DIR>
-python Snow_detect.py <S1_PRODUCT_NAME> <REFERENCE_GAMMA0> <WRITABLE_OUTPUT_DIR>
+python Sentinel_1_specific_name_download_process.py <S1_NAME> <SCENE_DIR> --scene-dir
+python cal_LIA.py <S1_NAME> <SCENE_DIR> --incidence-angle <SCENE_DIR>/<...>incidenceAngleFromEllipsoid.tif \
+    --metadata-dir <SCENE_DIR> [--orbit-direction ASCENDING]
+python normalize_gamma0.py <GAMMA0_VV> <GAMMA0_VH> <ELLIPSOID_INCIDENCE_ANGLE> <OUT_DIR>
 ```
 
-If LIA orbit direction cannot be obtained automatically, provide it directly:
+Only the SNAP chain is supported for downloads; Gamma0 from other chains (e.g. ASF
+HyP3 RTC) gave different flood maps in our tests.
+
+## Post stage (`run_scenes.sh`)
+
+| Script | What it does |
+|---|---|
+| `snow_possible.py` | Where snow or ice is physically possible at the S1 time: 2 m temperature moved to the DEM height, model snow depth, lake / sea ice. ERA5 (Google ARCO copy) when it covers the S1 hour (ERA5T, about 6 days behind), else NOAA GFS (a few hours behind). Tags the output `research` (ERA5) or `realtime` (GFS); `--gfs` forces GFS. Last line: `SNOW_POSSIBLE` / `SNOW_IMPOSSIBLE`. |
+| `snow_latest_clear.py` | Only when snow is possible: per pixel, Sentinel-2 SCL of the latest clear view in the 15 days up to the S1 day (Planetary Computer). Band 1: snow and its age (1-15 days), 0 no snow, 200 cloud only, 255 no data; band 2: age of the latest clear view. |
 
 ```bash
-python cal_LIA.py <S1_PRODUCT_NAME> <WRITABLE_WORK_DIR> \
-  --incidence-angle /path/to/incidence_angle.tif \
-  --metadata-dir /path/to/read_only_scene \
-  --orbit-direction ASCENDING
+python snow_possible.py <S1_NAME> <rapid/Morph_no_coh.tif> <post/S1_NAME_snow_possible.tif> [--gfs]
+python snow_latest_clear.py <S1_NAME> <rapid/Morph_no_coh.tif> <post/S1_NAME_snow.tif>
 ```
 
-For already-downloaded, unnormalized linear Gamma0 rasters, normalization can
-be run without downloading Sentinel-1 again:
+## Coherence stage (`run_coherence.sh`, optional)
+
+| Script | What it does |
+|---|---|
+| `find_bursts.py` | ASF catalogue: the SLC bursts of the scene that contain desert flood candidates, and the two earlier acquisitions of each burst (`LOOKBACK_DAYS`, default 40). |
+| `hyp3_coh.py` | HyP3 burst InSAR jobs (looks 5x1): event pair (pre1, co) and baseline pair (pre2, pre1) per burst; `submit`, `fetch`, `credits`. `fetch` keeps only the coherence raster (`*_corr.tif`) of each product. Pairs already on disk are never submitted again. Login: `EARTHDATA_TOKEN`, or `urs.earthdata.nasa.gov` in `~/.netrc`. |
+| `coh_loss.py` | Mosaics the burst coherence onto the RAPID grid: `<S1_NAME>_coh.tif` (band 1 baseline, band 2 event coherence, band 3 loss = baseline - event) and a PNG of the loss. |
 
 ```bash
-python normalize_gamma0.py \
-  <RAW_GAMMA0_VV> <RAW_GAMMA0_VH> \
-  <ELLIPSOID_INCIDENCE_ANGLE> <OUTPUT_FOLDER>
+python find_bursts.py <S1_NAME> bursts.json 40 candidates.tif
+python hyp3_coh.py submit bursts.json hyp3 <JOB_NAME>     # then, until pending is 0:
+python hyp3_coh.py fetch  bursts.json hyp3 <JOB_NAME>
+python coh_loss.py hyp3 <rapid/Morph_no_coh.tif> <coherence/S1_NAME>
 ```
-
-This writes `Gamma0_VV.tif` and `Gamma0_VH.tif` as
-`Gamma0 / cos(ellipsoid incidence angle)`. These outputs must be passed to
-RAPID without `--inc_angle_path`. Alternatively, pass the original
-unnormalized rasters and `--inc_angle_path` directly to RAPID and omit this
-separate normalization step.
-
-## Pipeline output structure
-
-Each Sentinel-1 product is written to its own subdirectory:
-
-```text
-<OUTPUT_ROOT>/
-+-- <S1_PRODUCT_NAME>/
-    +-- preprocessing/
-    |   +-- Gamma0_VV.tif
-    |   +-- Gamma0_VH.tif
-    |   +-- <S1_PRODUCT_NAME>_ice.tif
-    |   +-- <S1_PRODUCT_NAME>_cloud.tif
-    |   +-- <S1_PRODUCT_NAME>_LIA.tif
-    +-- masks/
-        +-- <S1_PRODUCT_NAME>_ice.tif
-        +-- <S1_PRODUCT_NAME>_cloud.tif
-        +-- <S1_PRODUCT_NAME>_LIA.tif
-        +-- <S1_PRODUCT_NAME>_desert.tif
-```
-
-Intermediate preprocessing files are removed after successful completion.

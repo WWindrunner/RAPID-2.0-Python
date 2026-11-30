@@ -335,7 +335,7 @@ def morph_pre_scene(scene_pack, blockSize=None):
     if blockSize is None:
         blockSize = int(getattr(args_co, "morphPreBlockSize", 3000))
 
-    dirMorph = getattr(args_co, "dirMorph", os.path.join(args_co.dirOut, "Morph"))
+    dirMorph = getattr(args_co, "dirMorph", args_co.dirOut)
     os.makedirs(dirMorph, exist_ok=True)
     fileOut = os.path.join(dirMorph, "hi_cred_bimod_th.npz")
 
@@ -1173,8 +1173,6 @@ def morph_block_worker(
     LCC_block,
     water_occ_block,
     lia_block,
-    ice_block,
-    desert_block,
     nCatPP,
     nCatQP,
     idx_vv,
@@ -1606,29 +1604,6 @@ def morph_block_worker(
 
     _save_debug(rasWB, "04_before_cleanup")
 
-    # ---- ice/snow pixel-level exclusion ----
-    # ice_block: 1 = ice/snow candidate, 0 = keep
-    if ice_block is not None:
-        ice_candidate = (
-                np.isfinite(ice_block)
-                & (ice_block == 1)
-        )
-
-        rasWB[ice_candidate & (~np.isnan(rasWB))] = 0
-
-    _save_debug(rasWB, "05_after_ice")
-
-    # ---- dark-area bare/sparse vegetation pixel-level exclusion ----
-    # ESA WorldCover: 60 = Bare / sparse vegetation.
-    if desert_block is not None:
-        desert_candidate = (
-                np.isfinite(desert_block)
-                & (desert_block == 1)
-        )
-
-        rasWB[desert_candidate & (~np.isnan(rasWB))] = 0
-
-    _save_debug(rasWB, "06_after_dark_area_bare_sparse")
 
     # =========================================================
     # Re-categorize the water classes based on LCC and VV/VH results
@@ -1987,10 +1962,11 @@ def morph_proc_scene_main(scene_pack, blockSize=None, batch_size=None):
         batch_size = int(getattr(args_vv, "morphBatchSize", 100))
     batch_size = max(1, int(batch_size))
 
-    dirMorph = getattr(args_vv, "dirMorph", os.path.join(args_vv.dirOut, "Morph"))
+    dirMorph = getattr(args_vv, "dirMorph", args_vv.dirOut)
     os.makedirs(dirMorph, exist_ok=True)
 
-    fileMorphOut = os.path.join(dirMorph, "Morph_final.tif")
+    # RAPID result before the post-process (Post_masks/apply_masks.py); classes 0-5
+    fileMorphOut = os.path.join(dirMorph, "Morph_no_coh.tif")
 
     fileWB_vv = getattr(args_vv, "fileCatInit", os.path.join(args_vv.dirOut, "Cat_init.tif"))
     fileWB_vh = getattr(args_vh, "fileCatInit", os.path.join(args_vh.dirOut, "Cat_init.tif"))
@@ -2177,8 +2153,6 @@ def morph_proc_scene_main(scene_pack, blockSize=None, batch_size=None):
             water_occ_block = ds_vv.water_occurrence[r0Load:r0Load + nRowsLoad, c0Load:c0Load + nColsLoad]
 
             lia_block = None
-            ice_block = None
-            desert_block = None
 
             if getattr(ds_vv, "lia", None) is not None:
                 lia_block = ds_vv.lia[
@@ -2186,18 +2160,6 @@ def morph_proc_scene_main(scene_pack, blockSize=None, batch_size=None):
                     c0Load:c0Load + nColsLoad
                 ]
 
-            if getattr(ds_vv, "ice_mask", None) is not None:
-                ice_block = ds_vv.ice_mask[
-                    r0Load:r0Load + nRowsLoad,
-                    c0Load:c0Load + nColsLoad
-                ]
-
-            if getattr(ds_vv, "desert_mask", None) is not None:
-                desert_block = ds_vv.desert_mask[
-                    r0Load:r0Load + nRowsLoad,
-                    c0Load:c0Load + nColsLoad
-                ]
-            
             pending_tasks.append(
                 morph_block_worker(
                     iR=iR,
@@ -2221,8 +2183,6 @@ def morph_proc_scene_main(scene_pack, blockSize=None, batch_size=None):
                     LCC_block=LCC_block,
                     water_occ_block=water_occ_block,
                     lia_block=lia_block,
-                    ice_block=ice_block,
-                    desert_block=desert_block,
                     nCatPP=nCatPP,
                     nCatQP=nCatQP,
                     idx_vv=idx_vv,

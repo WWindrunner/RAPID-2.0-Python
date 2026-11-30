@@ -1,273 +1,166 @@
 #!/bin/bash
-
-# Process named Sentinel-1 scene folders in the order supplied.
+# RAPID real-time chain for named Sentinel-1 GRD scenes, in the order given:
+#   input  : CDSE download + SNAP (or the user's own Gamma0 tifs), LIA mask
+#   rapid  : RAPID.py -> <S1_NAME>/rapid/Morph_no_coh.tif
+#   post   : snow-possible map (GFS / ERA5), S2 latest-clear snow, desert mask, compactness
+#            -> <S1_NAME>/result/<S1_NAME>_result.tif + _quicklook.png
+# No waiting for coherence by default: flood in the desert mask is 200 (undetermined).
+# COHERENCE=true (or run_coherence.sh later) resolves it with Sentinel-1 coherence (HyP3)
+# -> <S1_NAME>_coh_result.tif.
 #
-# Required environment variables:
-#   OUTPUT_ROOT  RAPID output root
-#   INPUT_ROOT   only when DOWNLOAD_S1=false
+#   OUTPUT_ROOT=/path/out bash run_scenes.sh <S1_NAME> [<S1_NAME> ...]
 #
-# Optional environment variables:
-#   PREPROCESS_ROOT=             optional root for per-scene source products
-#   DOWNLOAD_S1=true
-#   CDSE_USERNAME / CDSE_PASSWORD (required when DOWNLOAD_S1=true)
-#   S1PRO_ENV=s1pro
-#   RAPID_ENV=RAPID_python
-#   PREPROCESS_GAMMA=true
-#   GENERATE_MASKS=true
-#   ORBIT_DIRECTION=             optional LIA fallback: ASCENDING/DESCENDING
-#   DESERT_MASK_VRT=             fixed global desert-mask VRT
-#   VV_NAME=Gamma0_VV.tif
-#   VH_NAME=Gamma0_VH.tif
-#   INC_ANGLE_NAME=incidenceAngleFromEllipsoid.tif
-#   RAPID_SCRATCH_ROOT=${SLURM_TMPDIR:-/tmp}
+# Environment:
+#   OUTPUT_ROOT        required; one folder per scene: OUTPUT_ROOT/<S1_NAME>/
+#   DOWNLOAD_S1=true   true: download from CDSE and process with SNAP (recommended)
+#                      false: use the user's tifs in INPUT_ROOT/<S1_NAME>/
+#   CDSE_USERNAME / CDSE_PASSWORD   required when DOWNLOAD_S1=true (never put them in a tracked file)
+#   INPUT_ROOT         required when DOWNLOAD_S1=false; read only, nothing is written there
+#   VV_NAME=Gamma0_VV.tif  VH_NAME=Gamma0_VH.tif  INC_ANGLE_NAME=incidenceAngleFromEllipsoid.tif
+#                      file names inside INPUT_ROOT/<S1_NAME>/. When the incidence-angle file
+#                      exists, VV / VH are normalized (divided by cos of the ellipsoid incidence
+#                      angle) into <S1_NAME>/input/ and the LIA mask is computed; otherwise VV / VH
+#                      are taken as already normalized and RAPID runs without the LIA mask.
+#   ORBIT_DIRECTION    ASCENDING / DESCENDING; LIA fallback when the orbit cannot be read or queried
+#   DESERT_MASK_VRT    global desert raster (VRT); unset = no desert step (warning)
+#   SNOW_MODEL=auto    auto: ERA5 when it covers the S1 hour (about 6 days behind), else GFS
+#                      (real time); gfs: always GFS
+#   COHERENCE=false    true: after all scenes, run run_coherence.sh on the completed ones
+#                      (Earthdata account with HyP3 credits, DESERT_MASK_VRT; waits for HyP3)
+#   S1PRO_ENV=s1pro  RAPID_ENV=RAPID_python   conda environments
+#   RAPID_SCRATCH_ROOT=${SLURM_TMPDIR:-/tmp}  RAPID / Dask temporary files
+#   SNAP_THREADS, SNAP_HEAP   optional SNAP limits (e.g. 16, 40G)
 #
-# When PREPROCESS_GAMMA=true, inputs are normalized before RAPID and
-# --inc_angle_path is deliberately omitted. When false, the original Gamma0
-# files are passed to RAPID together with --inc_angle_path so RAPID performs
-# the same normalization internally. Never use an incidence angle with inputs
-# that have already been normalized.
-# DESERT_MASK_VRT should point to the fixed global desert-mask dataset. If it
-# is omitted, each scene must already contain <S1_NAME>_desert.tif.
-
+# Every stage is skipped when its outputs exist; delete a stage folder to rerun that stage
+# (rapid/ needs input/, post/ and result/ need rapid/). Logs: <S1_NAME>/logs/<stage>.log.
 set -u
-
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-input_root=${INPUT_ROOT:-}
+S1=$script_dir/S1_download
 output_root=${OUTPUT_ROOT:-}
-preprocess_root=${PREPROCESS_ROOT:-}
-s1pro_env=${S1PRO_ENV:-s1pro}
-rapid_env=${RAPID_ENV:-RAPID_python}
-preprocess_gamma=${PREPROCESS_GAMMA:-true}
 download_s1=${DOWNLOAD_S1:-true}
-generate_masks=${GENERATE_MASKS:-true}
-orbit_direction=${ORBIT_DIRECTION:-}
-desert_mask_vrt=${DESERT_MASK_VRT:-}
+input_root=${INPUT_ROOT:-}
 vv_name=${VV_NAME:-Gamma0_VV.tif}
 vh_name=${VH_NAME:-Gamma0_VH.tif}
-inc_angle_name=${INC_ANGLE_NAME:-incidenceAngleFromEllipsoid.tif}
+inc_name=${INC_ANGLE_NAME:-incidenceAngleFromEllipsoid.tif}
+orbit_direction=${ORBIT_DIRECTION:-}
+desert_vrt=${DESERT_MASK_VRT:-}
+snow_model=${SNOW_MODEL:-auto}
+coherence=${COHERENCE:-false}
+s1pro_env=${S1PRO_ENV:-s1pro}
+rapid_env=${RAPID_ENV:-RAPID_python}
 scratch_root=${RAPID_SCRATCH_ROOT:-${SLURM_TMPDIR:-/tmp}}
 
-if [[ -z "$output_root" ]]; then
-    echo "Set OUTPUT_ROOT before running this script." >&2
-    exit 2
-fi
-
-if [[ $# -eq 0 ]]; then
-    echo "Usage: OUTPUT_ROOT=... $0 <S1_NAME> [S1_NAME ...]" >&2
-    exit 2
-fi
-
-case "${preprocess_gamma,,}" in
-    true|1|yes) preprocess_gamma=true ;;
-    false|0|no) preprocess_gamma=false ;;
-    *) echo "PREPROCESS_GAMMA must be true or false." >&2; exit 2 ;;
-esac
-case "${download_s1,,}" in
-    true|1|yes) download_s1=true ;;
-    false|0|no) download_s1=false ;;
-    *) echo "DOWNLOAD_S1 must be true or false." >&2; exit 2 ;;
-esac
-case "${generate_masks,,}" in
-    true|1|yes) generate_masks=true ;;
-    false|0|no) generate_masks=false ;;
-    *) echo "GENERATE_MASKS must be true or false." >&2; exit 2 ;;
-esac
-
+die() { echo "$*" >&2; exit 2; }
+[[ -n "$output_root" ]] || die "Set OUTPUT_ROOT."
+[[ $# -gt 0 ]] || die "Usage: OUTPUT_ROOT=... $0 <S1_NAME> [<S1_NAME> ...]"
+case "${download_s1,,}" in true|1|yes) download_s1=true ;; false|0|no) download_s1=false ;;
+    *) die "DOWNLOAD_S1 must be true or false." ;; esac
+case "$snow_model" in auto|gfs) ;; *) die "SNOW_MODEL must be auto or gfs." ;; esac
+case "${coherence,,}" in true|1|yes) coherence=true ;; false|0|no) coherence=false ;;
+    *) die "COHERENCE must be true or false." ;; esac
+[[ "$coherence" == false || -n "$desert_vrt" ]] || die "COHERENCE=true needs DESERT_MASK_VRT."
 output_root=$(realpath -m -- "$output_root")
-if [[ -n "$preprocess_root" ]]; then
-    preprocess_root=$(realpath -m -- "$preprocess_root")
-fi
-if [[ "$download_s1" == false ]]; then
-    if [[ -z "$input_root" ]]; then
-        echo "Set INPUT_ROOT when DOWNLOAD_S1=false." >&2
-        exit 2
-    fi
-    if ! input_root=$(realpath -e -- "$input_root"); then
-        echo "INPUT_ROOT does not exist: $input_root" >&2
-        exit 2
-    fi
-    case "$output_root/" in
-        "$input_root/"|"$input_root/"*)
-            echo "OUTPUT_ROOT must not be the input directory or one of its subdirectories." >&2
-            exit 2
-            ;;
-    esac
-    if [[ -n "$preprocess_root" ]]; then
-        case "$preprocess_root/" in
-            "$input_root/"|"$input_root/"*)
-                echo "PREPROCESS_ROOT must not be the input directory or one of its subdirectories." >&2
-                exit 2
-                ;;
-        esac
-    fi
+if [[ "$download_s1" == true ]]; then
+    [[ -n "${CDSE_USERNAME:-}" && -n "${CDSE_PASSWORD:-}" ]] || die "Set CDSE_USERNAME and CDSE_PASSWORD."
 else
-    if [[ -z "${CDSE_USERNAME:-}" || -z "${CDSE_PASSWORD:-}" ]]; then
-        echo "Set CDSE_USERNAME and CDSE_PASSWORD when DOWNLOAD_S1=true." >&2
-        exit 2
-    fi
+    [[ -n "$input_root" ]] || die "Set INPUT_ROOT when DOWNLOAD_S1=false."
+    input_root=$(realpath -e -- "$input_root") || die "INPUT_ROOT does not exist."
+    case "$output_root/" in "$input_root/"*) die "OUTPUT_ROOT must not be inside INPUT_ROOT." ;; esac
 fi
+[[ -z "$desert_vrt" || -f "$desert_vrt" ]] || die "DESERT_MASK_VRT does not exist: $desert_vrt"
+[[ -n "$desert_vrt" ]] || echo "WARNING: DESERT_MASK_VRT not set: no desert step" >&2
 mkdir -p -- "$output_root"
-if [[ -n "$preprocess_root" ]]; then
-    mkdir -p -- "$preprocess_root"
-fi
 
-successful=()
-failed=()
+py_s1() { conda run --no-capture-output -n "$s1pro_env" python -u "$@"; }
 
-for scene in "$@"; do
-    scene_output="$output_root/$scene"
-    if [[ -n "$preprocess_root" ]]; then
-        preprocess_dir="$preprocess_root/$scene"
-    else
-        preprocess_dir="$scene_output/preprocessing"
-    fi
-    generated_desert=false
-
-    echo "[$scene] starting"
-
+stage_input() {  # sets vv, vh, lia
+    local s=$1 X=$2 I=$2/input log=$2/logs/download.log
+    lia=""
     if [[ "$download_s1" == true ]]; then
-        mkdir -p -- "$preprocess_dir"
-        rapid_vv="$preprocess_dir/Gamma0_VV.tif"
-        rapid_vh="$preprocess_dir/Gamma0_VH.tif"
-        if ! conda run -n "$s1pro_env" python \
-            "$script_dir/S1_download/Sentinel_1_specific_name_download_process.py" \
-            "$scene" "$preprocess_dir"; then
-            echo "[$scene] Sentinel-1 download/preprocessing failed; continuing." >&2
-            failed+=("$scene:S1-download")
-            continue
-        fi
-        incidence=$(find "$preprocess_dir" -maxdepth 1 -type f \
-            -name '*incidenceAngleFromEllipsoid.tif' -print -quit)
-        if [[ ! -f "$rapid_vv" || ! -f "$rapid_vh" || -z "$incidence" ]]; then
-            echo "[$scene] downloaded preprocessing outputs are incomplete." >&2
-            failed+=("$scene:S1-preprocessing")
-            continue
-        fi
-        scene_dir="$preprocess_dir"
-        rapid_incidence_args=()
+        vv=$I/Gamma0_VV.tif; vh=$I/Gamma0_VH.tif; lia=$I/${s}_LIA.tif
+        [[ -s $vv && -s $vh && -s $lia ]] && return 0
+        mkdir -p "$I"
+        echo "[$s] input: CDSE download + SNAP -> $I"
+        py_s1 "$S1/Sentinel_1_specific_name_download_process.py" "$s" "$I" --scene-dir >> "$log" 2>&1 \
+            || { echo "download/SNAP failed"; return 1; }
+        local angle; angle=$(find "$I" -maxdepth 1 -name '*incidenceAngleFromEllipsoid.tif' -print -quit)
+        [[ -s $vv && -s $vh && -n "$angle" ]] || { echo "SNAP outputs incomplete"; return 1; }
+        py_s1 "$S1/cal_LIA.py" "$s" "$I" --incidence-angle "$angle" --metadata-dir "$I" \
+            ${orbit_direction:+--orbit-direction "$orbit_direction"} >> "$log" 2>&1 || { echo "LIA failed"; return 1; }
+        # Keep only what a rerun needs (Gamma0_VV/VH, LIA); SNAP intermediates go.
+        rm -f -- "$I"/*.zip "$I"/*_DEM.tif "$I"/*incidenceAngleFromEllipsoid.tif "$I"/*localIncidenceAngle.tif \
+            "$I"/*_gamma0-rtc.tif "$I"/*_manifest.safe "$I"/*_proc.xml
     else
-        scene_dir="$input_root/$scene"
-        vv="$scene_dir/$vv_name"
-        vh="$scene_dir/$vh_name"
-        incidence="$scene_dir/$inc_angle_name"
-        if [[ ! -f "$vv" || ! -f "$vh" || ! -f "$incidence" ]]; then
-            echo "[$scene] missing VV, VH, or incidence-angle input; skipping." >&2
-            failed+=("$scene:input")
-            continue
+        local D=$input_root/$s
+        local uvv=$D/$vv_name uvh=$D/$vh_name inc=$D/$inc_name
+        [[ -f $uvv && -f $uvh ]] || { echo "missing $uvv or $uvh"; return 1; }
+        if [[ -f $inc ]]; then
+            vv=$I/Gamma0_VV.tif; vh=$I/Gamma0_VH.tif; lia=$I/${s}_LIA.tif
+            [[ -s $vv && -s $vh && -s $lia ]] && return 0
+            mkdir -p "$I"
+            echo "[$s] input: normalizing the user's Gamma0 with $inc_name -> $I"
+            py_s1 "$S1/normalize_gamma0.py" "$uvv" "$uvh" "$inc" "$I" >> "$log" 2>&1 || { echo "normalization failed"; return 1; }
+            py_s1 "$S1/cal_LIA.py" "$s" "$I" --incidence-angle "$inc" --metadata-dir "$D" \
+                ${orbit_direction:+--orbit-direction "$orbit_direction"} >> "$log" 2>&1 || { echo "LIA failed"; return 1; }
+            rm -f -- "$I/DEM_merged.tif"
+        else
+            echo "[$s] input: no $inc_name: VV/VH taken as normalized, no LIA mask" | tee -a "$log"
+            vv=$uvv; vh=$uvh
         fi
-        rapid_vv="$vv"
-        rapid_vh="$vh"
-        rapid_incidence_args=(--inc_angle_path "$incidence")
+    fi
+}
+
+failed=(); done_ok=()
+for s in "$@"; do
+    X=$output_root/$s
+    mkdir -p "$X/logs"
+    echo "[$s] start $(date -u +%FT%TZ)"
+    stage_input "$s" "$X" || { echo "[$s] FAILED input (see logs/download.log)" >&2; failed+=("$s:input"); continue; }
+    printf 'VV=%s\nVH=%s\nLIA=%s\n' "$vv" "$vh" "$lia" > "$X/logs/inputs.txt"
+
+    morph=$X/rapid/Morph_no_coh.tif
+    if [[ ! -s $morph ]]; then
+        echo "[$s] rapid"
+        largs=(); [[ -n "$lia" ]] && largs=(--LIA_path "$lia")
+        conda run --no-capture-output -n "$rapid_env" python -u "$script_dir/RAPID.py" "$vv" "$vh" "$output_root" \
+            --granules "$s" --scratch_dir "$scratch_root" "${largs[@]}" >> "$X/logs/rapid.log" 2>&1
+        [[ -s $morph ]] || { echo "[$s] FAILED rapid (see logs/rapid.log)" >&2; failed+=("$s:rapid"); continue; }
     fi
 
-    if [[ "$download_s1" == false && "$preprocess_gamma" == true ]]; then
-        normalized_dir="$preprocess_dir"
-        if ! conda run -n "$s1pro_env" python \
-            "$script_dir/S1_download/normalize_gamma0.py" \
-            "$vv" "$vh" "$incidence" "$normalized_dir"; then
-            echo "[$scene] Gamma0 preprocessing failed; continuing." >&2
-            failed+=("$scene:normalization")
-            continue
+    P=$X/post; Rd=$X/result; result=$Rd/${s}_result.tif; log=$X/logs/post.log
+    if [[ ! -s $result ]]; then
+        echo "[$s] post"
+        mkdir -p "$P" "$Rd"
+        sp=$P/${s}_snow_possible.tif
+        if [[ ! -s $sp ]]; then
+            gfs=(); [[ "$snow_model" == gfs ]] && gfs=(--gfs)
+            py_s1 "$S1/snow_possible.py" "$s" "$morph" "$sp" "${gfs[@]}" >> "$log" 2>&1 \
+                || { echo "[$s] FAILED snow_possible" >&2; failed+=("$s:snow_possible"); continue; }
         fi
-        rapid_vv="$normalized_dir/Gamma0_VV.tif"
-        rapid_vh="$normalized_dir/Gamma0_VH.tif"
-        rapid_incidence_args=()
-    fi
-
-    if [[ "$generate_masks" == true ]]; then
-        mkdir -p -- "$preprocess_dir"
-        if ! conda run -n "$s1pro_env" python \
-            "$script_dir/S1_download/Snow_detect.py" \
-            "$scene" "$rapid_vv" "$preprocess_dir"; then
-            echo "[$scene] snow/cloud mask generation failed; continuing." >&2
-            failed+=("$scene:snow-cloud")
-            continue
-        fi
-
-        lia_direction_args=()
-        if [[ -n "$orbit_direction" ]]; then
-            lia_direction_args=(--orbit-direction "$orbit_direction")
-        fi
-        if ! conda run -n "$s1pro_env" python \
-            "$script_dir/S1_download/cal_LIA.py" "$scene" "$preprocess_dir" \
-            --incidence-angle "$incidence" \
-            --metadata-dir "$scene_dir" \
-            "${lia_direction_args[@]}"; then
-            echo "[$scene] LIA mask generation failed; continuing." >&2
-            failed+=("$scene:LIA")
-            continue
-        fi
-
-        desert="$preprocess_dir/${scene}_desert.tif"
-        if [[ -n "$desert_mask_vrt" ]]; then
-            if [[ ! -f "$desert_mask_vrt" ]]; then
-                echo "[$scene] DESERT_MASK_VRT does not exist: $desert_mask_vrt" >&2
-                failed+=("$scene:desert-input")
-                continue
+        snow_args=(--snow-possible "$sp")
+        if [[ "$(conda run -n "$s1pro_env" python -c "import rasterio,sys; print(int((rasterio.open(sys.argv[1]).read(1)==1).any()))" "$sp")" == 1 ]]; then
+            sn=$P/${s}_snow.tif
+            if [[ ! -s $sn ]]; then
+                py_s1 "$S1/snow_latest_clear.py" "$s" "$morph" "$sn" >> "$log" 2>&1 \
+                    || { echo "[$s] FAILED snow_latest_clear" >&2; failed+=("$s:snow"); continue; }
             fi
-            if ! conda run -n "$s1pro_env" python \
-                "$script_dir/S1_download/Desert_mask.py" \
-                "$rapid_vv" "$desert_mask_vrt" "$desert"; then
-                echo "[$scene] desert-mask clipping failed; continuing." >&2
-                failed+=("$scene:desert")
-                continue
-            fi
-            generated_desert=true
-        elif [[ ! -f "$desert" ]]; then
-            echo "[$scene] set DESERT_MASK_VRT or provide $desert; continuing." >&2
-            failed+=("$scene:desert-input")
-            continue
+            snow_args+=(--snow "$sn")
         fi
+        desert_args=(); [[ -n "$desert_vrt" ]] && desert_args=(--desert "$desert_vrt" --desert-out "$P/${s}_desert.tif")
+        py_s1 "$script_dir/Post_masks/apply_masks.py" "$morph" "$result" "${desert_args[@]}" "${snow_args[@]}" \
+            --vv "$vv" --quicklook-title "$s  real-time result (no coherence)" >> "$log" 2>&1
+        [[ -s $result ]] || { echo "[$s] FAILED post (see logs/post.log)" >&2; failed+=("$s:post"); continue; }
     fi
-
-    rapid_mask_args=()
-    lia="$preprocess_dir/${scene}_LIA.tif"
-    ice="$preprocess_dir/${scene}_ice.tif"
-    cloud="$preprocess_dir/${scene}_cloud.tif"
-    desert="$preprocess_dir/${scene}_desert.tif"
-    if [[ "$generate_masks" == false ]]; then
-        [[ -f "$scene_dir/${scene}_LIA.tif" ]] && lia="$scene_dir/${scene}_LIA.tif"
-        [[ -f "$scene_dir/${scene}_ice.tif" ]] && ice="$scene_dir/${scene}_ice.tif"
-        [[ -f "$scene_dir/${scene}_cloud.tif" ]] && cloud="$scene_dir/${scene}_cloud.tif"
-        [[ -f "$scene_dir/${scene}_desert.tif" ]] && desert="$scene_dir/${scene}_desert.tif"
-    fi
-    [[ -f "$lia" ]] && rapid_mask_args+=(--LIA_path "$lia")
-    [[ -f "$ice" ]] && rapid_mask_args+=(--ice_mask_path "$ice")
-    [[ -f "$cloud" ]] && rapid_mask_args+=(--cloud_mask_path "$cloud")
-    [[ -f "$desert" ]] && rapid_mask_args+=(--desert_mask_path "$desert")
-
-    if conda run -n "$rapid_env" python -u "$script_dir/RAPID.py" \
-        "$rapid_vv" "$rapid_vh" "$output_root" \
-        --granules "$scene" \
-        --scratch_dir "$scratch_root" \
-        "${rapid_incidence_args[@]}" \
-        "${rapid_mask_args[@]}"; then
-        successful+=("$scene")
-        if [[ "$generated_desert" == true ]]; then
-            rm -f -- "$desert"
-        fi
-        if [[ "$download_s1" == true ]]; then
-            rm -f -- \
-                "$preprocess_dir"/*.zip \
-                "$preprocess_dir"/*incidenceAngleFromEllipsoid.tif \
-                "$preprocess_dir"/*localIncidenceAngle.tif \
-                "$preprocess_dir"/*_manifest.safe \
-                "$preprocess_dir"/*_proc.xml \
-                "$preprocess_dir"/*_gamma0-elp.tif
-        fi
-        echo "[$scene] completed"
-    else
-        failed+=("$scene:RAPID")
-        echo "[$scene] RAPID failed; continuing." >&2
-    fi
+    echo "[$s] done -> $result"
+    done_ok+=("$s")
 done
 
-echo "Completed scenes: ${#successful[@]}"
-if [[ ${#successful[@]} -gt 0 ]]; then
-    printf '  %s\n' "${successful[@]}"
-fi
+echo "Completed scenes: ${#done_ok[@]}"; printf '  %s\n' "${done_ok[@]}"
 echo "Failed scenes: ${#failed[@]}"
-if [[ ${#failed[@]} -gt 0 ]]; then
-    printf '  %s\n' "${failed[@]}"
-    exit 1
+(( ${#failed[@]} )) && printf '  %s\n' "${failed[@]}"
+coh_rc=0
+if [[ "$coherence" == true ]] && (( ${#done_ok[@]} )); then
+    echo "== coherence (run_coherence.sh)"
+    OUTPUT_ROOT=$output_root DESERT_MASK_VRT=$desert_vrt bash "$script_dir/run_coherence.sh" "${done_ok[@]}" || coh_rc=1
 fi
+(( ${#failed[@]} == 0 && coh_rc == 0 ))

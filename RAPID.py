@@ -351,15 +351,6 @@ def parse(config_json=None):
     parser.add_argument('--inc_angle_path', type=str, default=None,
                         help='Optional local single-band ellipsoid incidence-angle raster in degrees. If omitted, input Gamma0 is assumed to be already normalized.')
 
-    parser.add_argument('--ice_mask_path', type=str, default=None,
-                        help='Optional precomputed ice raster path (binary, 1 for ice).')
-
-    parser.add_argument('--cloud_mask_path', type=str, default=None,
-                        help='Optional binary persistent-cloud reference mask; saved but not used for exclusion.')
-
-    parser.add_argument('--desert_mask_path', type=str, default=None,
-                        help='Optional precomputed dark area raster path (binary, 1 for dark area).')
-
     parser.add_argument('--LIA_th', type=float, default=50.0,
                         help='Deprecated compatibility option; binary LIA masks are thresholded during preprocessing.')
 
@@ -400,7 +391,10 @@ def dup_args(args, filepath, granuele_name, wotif=None):
     args_new.filepath = filepath
     args_new.wotif = wotif
 
-    args_new.dirOut = os.path.join(args_new.WORK_PATH, granuele_name)
+    # <OUT_PATH>/<S1_NAME>/rapid/: LIA / LCC / occurrence, Morph_no_coh.tif, TempPol_VV/VH.
+    # The post-process (run_scenes.sh) writes post/, coherence/, result/ next to it.
+    args_new.dirOut = os.path.join(args_new.WORK_PATH, granuele_name, "rapid")
+    args_new.dirMorph = args_new.dirOut
     args_new.logFile = os.path.join(args_new.dirOut, 'sta_log.csv')
 
     # scene-level temp root
@@ -791,6 +785,9 @@ def Morph_proc_scene(scene_pack):
     return scene_pack
 
 
+REMOVED_OPTIONS = {"ice_mask_path", "cloud_mask_path", "desert_mask_path"}
+
+
 @tim
 def RAPID(*args, **kwargs):
     import logging
@@ -819,6 +816,11 @@ def RAPID(*args, **kwargs):
                 raise ValueError(f"Invalid optional argument: {key}")
 
             key = key[2:]
+            if key in REMOVED_OPTIONS:
+                raise ValueError(
+                    f"--{key} was removed: snow/ice, cloud and desert are applied after RAPID by "
+                    "Post_masks/apply_masks.py (see run_scenes.sh). RAPID takes --LIA_path only."
+                )
 
             # flag argument
             if i + 1 >= len(extra_args) or (

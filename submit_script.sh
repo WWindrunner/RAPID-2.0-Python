@@ -18,10 +18,11 @@ cd "$project_root"
 
 export S1PRO_ENV="s1pro"
 export RAPID_ENV="RAPID_python"
-export OUTPUT_ROOT="/path/to/results"
-# Optional: keep downloaded/normalized Gamma0 source data outside OUTPUT_ROOT.
-# export PREPROCESS_ROOT="/path/to/preprocessed-data"
+export OUTPUT_ROOT="/path/to/results"   # one folder per scene: OUTPUT_ROOT/<S1_NAME>/
 export DESERT_MASK_VRT="/path/to/global_desert_mask.vrt"
+# export SNOW_MODEL=gfs                 # default auto: ERA5 when available, else GFS (real time)
+export COHERENCE=false                  # true: coherence step after all scenes (Earthdata account
+                                        # with HyP3 credits; waits for HyP3, so allow more time)
 export RAPID_SCRATCH_ROOT="${SLURM_TMPDIR:-/tmp}"
 
 # Automatic download mode. Export CDSE_USERNAME and CDSE_PASSWORD in the
@@ -36,7 +37,11 @@ scenes=(
 
 bash "$project_root/run_scenes.sh" "${scenes[@]}"
 
-# For read-only local inputs instead, replace the download settings above with:
+# For your own Gamma0 tifs instead (read only), replace the download settings above with:
 # export DOWNLOAD_S1=false
-# export INPUT_ROOT="/path/to/local/scenes"
-# export PREPROCESS_GAMMA=true
+# export INPUT_ROOT="/path/to/local/scenes"   # INPUT_ROOT/<S1_NAME>/Gamma0_VV.tif, Gamma0_VH.tif and,
+#                                             # optionally, incidenceAngleFromEllipsoid.tif
+#                                             # (present: normalized + LIA mask; absent: taken as normalized)
+
+# Coherence later instead of COHERENCE=true (same OUTPUT_ROOT and DESERT_MASK_VRT):
+# bash "$project_root/run_coherence.sh" "${scenes[@]}"

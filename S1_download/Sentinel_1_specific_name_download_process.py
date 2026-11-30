@@ -1,21 +1,17 @@
 import argparse
+from contextlib import contextmanager
 import datetime
 import glob
 import os
+import shutil
 import sys
-import zipfile
 from sys import stdout
 
 import numpy as np
-import rasterio
+import pandas as pd
 import requests
-from pyroSAR.snap.util import geocode
-from rasterio.enums import Resampling
-from rasterio.vrt import WarpedVRT
 
-snap_bin = os.environ.get("SNAP_BIN")
-if snap_bin:
-    os.environ["PATH"] = snap_bin + os.pathsep + os.environ.get("PATH", "")
+os.environ['PATH'] += ':/tank/data/SFS/xinyis/shared/apps/esa-snap/bin'
 
 
 def log_in(username, password):
@@ -26,12 +22,11 @@ def log_in(username, password):
         "username": username,
         "password": password
     }
-    response = requests.post(auth_url, data=auth_data, timeout=60)
-    response.raise_for_status()
+    response = requests.post(auth_url, data=auth_data)
     access_token = response.json().get("access_token")
 
     if not access_token:
-        raise RuntimeError("Copernicus authentication returned no access token")
+        raise RuntimeError("Copernicus Data Space authentication failed")
     return access_token
 
 def search_sentinel_with_S1name(S1name):
@@ -40,10 +35,105 @@ def search_sentinel_with_S1name(S1name):
         "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?"
         f"$filter=Name eq '{S1name_with_safe}'"
     )
-    response = requests.get(query_url, timeout=60)
-    response.raise_for_status()
+    response = requests.get(query_url)
     response_json = response.json()
-    return response_json.get("value", [])
+    df = pd.DataFrame.from_dict(response_json['value'])
+    
+    return df
+
+
+# CDSE allows 4 concurrent download connections per user (documentation, Quotas).
+CDSE_MAX_DOWNLOADS = int(os.environ.get("CDSE_MAX_DOWNLOADS", "4"))
+
+
+@contextmanager
+def cdse_download_slot():
+    """Hold one of CDSE_MAX_DOWNLOADS lock files shared by all of this user's processes,
+    so parallel scenes and array tasks stay within the CDSE connection limit."""
+    import fcntl
+    import time
+
+    lock_dir = os.path.expanduser(os.environ.get("CDSE_LOCK_DIR", "~/.cache/s1_download/cdse_slots"))
+    os.makedirs(lock_dir, exist_ok=True)
+    while True:
+        for i in range(CDSE_MAX_DOWNLOADS):
+            handle = open(os.path.join(lock_dir, f"slot{i}"), "w")
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.close()
+                continue
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                handle.close()
+            return
+        time.sleep(10)
+
+
+@contextmanager
+def user_lock(name):
+    """Exclusive lock shared by all of this user's processes on the machine."""
+    import fcntl
+
+    lock_dir = os.path.expanduser(os.environ.get("CDSE_LOCK_DIR", "~/.cache/s1_download/cdse_slots"))
+    os.makedirs(lock_dir, exist_ok=True)
+    with open(os.path.join(lock_dir, f"{name}.lock"), "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def prime_snap_version_cache(ExamineSnap):
+    """Fill pyroSAR's SNAP module-version cache from <SNAP>/*/update_tracking/*.xml.
+
+    These are the installed-module records the launcher itself reports, so the
+    result matches `snap --modules --list` without starting SNAP. Returns False
+    (cache untouched) if the records or the microwave toolbox are not found.
+    """
+    import xml.etree.ElementTree as ET
+
+    if ExamineSnap._version_dict is not None:
+        return True
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.realpath(ExamineSnap().path)))
+    except Exception:
+        return False
+    versions = {}
+    for record in glob.glob(os.path.join(root, "*", "update_tracking", "*.xml")):
+        try:
+            module = ET.parse(record).getroot()
+            release = module.find("module_version")
+            versions[module.get("codename")] = {"version": release.get("specification_version"),
+                                                "state": "Installed"}
+        except Exception:
+            continue
+    # Clusters without update_tracking (e.g. snap/, which holds snap-core): the
+    # version is the module JAR's OpenIDE-Module-Specification-Version.
+    import zipfile
+    for config in glob.glob(os.path.join(root, "*", "config", "Modules", "*.xml")):
+        try:
+            module = ET.parse(config).getroot()
+            code = module.get("name")
+            jar = module.find("param[@name='jar']")
+            if code in versions or jar is None:
+                continue
+            cluster = os.path.dirname(os.path.dirname(os.path.dirname(config)))
+            with zipfile.ZipFile(os.path.join(cluster, jar.text)) as archive:
+                manifest = archive.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
+            for line in manifest.splitlines():
+                if line.startswith("OpenIDE-Module-Specification-Version:"):
+                    versions[code] = {"version": line.split(":", 1)[1].strip(), "state": "Installed"}
+                    break
+        except Exception:
+            continue
+    if "eu.esa.microwavetbx.microwavetbx.kit" not in versions:
+        return False
+    ExamineSnap._version_dict = versions
+    return True
 
 
 def download_Sentinel_with_ids_names(ids, name, output_dir, access_token):
@@ -56,26 +146,45 @@ def download_Sentinel_with_ids_names(ids, name, output_dir, access_token):
     stdout.flush()
     output_path = os.path.join(output_dir, output_filename)
     os.makedirs(output_dir, exist_ok=True)
-    partial_path = f"{output_path}.part"
-    try:
-        with requests.get(
-            download_url, headers=download_headers, stream=True, timeout=300
-        ) as response:
-            response.raise_for_status()
-            with open(partial_path, 'wb') as output:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        output.write(chunk)
-        os.replace(partial_path, output_path)
-        print(" completed.")
-    finally:
-        if os.path.exists(partial_path):
-            os.remove(partial_path)
+    with requests.get(download_url, headers=download_headers, stream=True) as r:
+        if r.status_code == 200:
+            total_size = int(r.headers.get('content-length', 0))
+            chunk_size = 8192
+
+            # Write to .part first: an interrupted download must not look complete.
+            partial_path = output_path + ".part"
+            with open(partial_path, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=chunk_size):
+                    f.write(chunk)
+            os.replace(partial_path, output_path)
+
+
+            print(" completed.")
+        else:
+            raise RuntimeError(f"Sentinel-1 download failed with status {r.status_code}.")
 
 def process_snentinel_images(file, processed_path):
+    from pyroSAR.snap.auxil import ExamineSnap
+    from pyroSAR.snap.util import geocode
+
+    # pyroSAR reads the SNAP version through the SNAP GUI launcher
+    # (snap --nogui --modules --list --refresh): one instance per user, a network
+    # refresh, and on compute nodes it can stall for hours. Fill pyroSAR's
+    # version cache from the installed-module records instead; fall back to the
+    # launcher only if those cannot be read.
+    if not prime_snap_version_cache(ExamineSnap):
+        with user_lock("snap_version"):
+            ExamineSnap().get_version("microwavetbx")
+
     target_resolution = 20
-    terrain_flat_bool = False
+    terrain_flat_bool = True
     remove_therm_noise_bool = True
+
+    # Optional per-process SNAP limits, so several scenes can share a node:
+    # SNAP_THREADS -> gpt -q; SNAP_HEAP (e.g. 24G) -> Java -Xmx (the SNAP install sets 528G).
+    gpt_args = ["-q", os.environ["SNAP_THREADS"]] if os.environ.get("SNAP_THREADS") else None
+    if os.environ.get("SNAP_HEAP"):
+        os.environ["_JAVA_OPTIONS"] = f"-Xmx{os.environ['SNAP_HEAP']}"
 
     geocode(
         infile=file,
@@ -88,200 +197,127 @@ def process_snentinel_images(file, processed_path):
         clean_edges=True,
         terrainFlattening=terrain_flat_bool,
         removeS1ThermalNoise=remove_therm_noise_bool,
-        export_extra=['incidenceAngleFromEllipsoid', 'localIncidenceAngle'],
-        demName='ACE30',
+        export_extra=['incidenceAngleFromEllipsoid', 'localIncidenceAngle', 'DEM'],
+        demName='Copernicus 30m Global DEM',
         nodataValueAtSea=False,
+        gpt_args=gpt_args,
     )
 
 
 def incidence_process(VV_VH_incidence_path):
-    def exactly_one(pattern, label):
-        matches = sorted(glob.glob(os.path.join(VV_VH_incidence_path, pattern)))
-        if len(matches) != 1:
-            raise RuntimeError(
-                f"Expected exactly one {label}, found {len(matches)}"
-            )
-        return matches[0]
+    from osgeo import gdal
 
-    vv_path = exactly_one("*VV_gamma0-elp.tif", "raw VV Gamma0 raster")
-    vh_path = exactly_one("*VH_gamma0-elp.tif", "raw VH Gamma0 raster")
-    angle_path = exactly_one(
-        "*incidenceAngleFromEllipsoid.tif", "ellipsoid incidence-angle raster"
-    )
-    output_paths = {
-        "VV": os.path.join(VV_VH_incidence_path, "Gamma0_VV.tif"),
-        "VH": os.path.join(VV_VH_incidence_path, "Gamma0_VH.tif"),
-    }
-    temporary_paths = {
-        key: f"{path}.partial.tif" for key, path in output_paths.items()
-    }
+    ds1 = gdal.Open(glob.glob(f"{VV_VH_incidence_path}/*VV_gamma0-rtc.tif")[0])
+    band1 = ds1.GetRasterBand(1).ReadAsArray().astype(float)
 
-    try:
-        with (
-            rasterio.open(vv_path) as vv,
-            rasterio.open(vh_path) as vh,
-            rasterio.open(angle_path) as angle,
-        ):
-            if (
-                vv.count != 1
-                or vh.count != 1
-                or angle.count != 1
-                or vv.crs is None
-                or vh.crs is None
-                or angle.crs is None
-            ):
-                raise ValueError(
-                    "VV, VH, and incidence angle must be georeferenced "
-                    "single-band rasters"
-                )
-            if (
-                vv.width != vh.width
-                or vv.height != vh.height
-                or vv.crs != vh.crs
-                or not vv.transform.almost_equals(vh.transform)
-            ):
-                raise ValueError("Raw VV and VH rasters do not use the same grid")
+    ds2 = gdal.Open(glob.glob(f"{VV_VH_incidence_path}/*VH_gamma0-rtc.tif")[0])
+    band2 = ds2.GetRasterBand(1).ReadAsArray().astype(float)
 
-            profile = vv.profile.copy()
-            profile.update(
-                driver="GTiff", count=1, dtype="float32", nodata=-9999.0,
-                compress="deflate", predictor=3, tiled=True,
-                blockxsize=256, blockysize=256, BIGTIFF="IF_SAFER",
-            )
-            with (
-                WarpedVRT(
-                    angle,
-                    crs=vv.crs,
-                    transform=vv.transform,
-                    width=vv.width,
-                    height=vv.height,
-                    resampling=Resampling.bilinear,
-                    nodata=np.nan,
-                ) as aligned_angle,
-                rasterio.open(temporary_paths["VV"], "w", **profile) as out_vv,
-                rasterio.open(temporary_paths["VH"], "w", **profile) as out_vh,
-            ):
-                for _, window in vv.block_windows(1):
-                    vv_values = vv.read(1, window=window, masked=True).astype(
-                        np.float32
-                    ).filled(np.nan)
-                    vh_values = vh.read(1, window=window, masked=True).astype(
-                        np.float32
-                    ).filled(np.nan)
-                    angle_values = aligned_angle.read(
-                        1, window=window, masked=True
-                    ).astype(np.float32).filled(np.nan)
-                    cosine = np.cos(np.deg2rad(angle_values)).astype(np.float32)
-                    valid = (
-                        np.isfinite(vv_values)
-                        & np.isfinite(vh_values)
-                        & (vv_values >= 0)
-                        & (vh_values >= 0)
-                        & np.isfinite(angle_values)
-                        & (angle_values > 0)
-                        & (angle_values < 90)
-                        & np.isfinite(cosine)
-                        & (cosine > 0)
-                    )
-                    normalized_vv = np.full(vv_values.shape, -9999.0, np.float32)
-                    normalized_vh = np.full(vh_values.shape, -9999.0, np.float32)
-                    np.divide(vv_values, cosine, out=normalized_vv, where=valid)
-                    np.divide(vh_values, cosine, out=normalized_vh, where=valid)
-                    out_vv.write(normalized_vv, 1, window=window)
-                    out_vh.write(normalized_vh, 1, window=window)
+    ds3 = gdal.Open(glob.glob(f"{VV_VH_incidence_path}/*incidenceAngleFromEllipsoid.tif")[0])
+    band3 = ds3.GetRasterBand(1).ReadAsArray().astype(float)
 
-        for key, final_path in output_paths.items():
-            os.replace(temporary_paths[key], final_path)
-    finally:
-        for temporary_path in temporary_paths.values():
-            if os.path.isfile(temporary_path):
-                os.remove(temporary_path)
+    # Normalize backscatter using the ellipsoid incidence angle.
+    cos_band = np.cos(np.deg2rad(band3))
 
+    result1 = band1 / cos_band
 
-def valid_single_band_raster(path):
-    if not os.path.isfile(path):
-        return False
-    try:
-        with rasterio.open(path) as src:
-            return (
-                src.count == 1
-                and src.width > 0
-                and src.height > 0
-                and src.crs is not None
-            )
-    except (OSError, rasterio.errors.RasterioError):
-        return False
+    driver = gdal.GetDriverByName('GTiff')
+    out_ds = driver.Create(f"{VV_VH_incidence_path}/Gamma0_VV.tif",
+                           ds1.RasterXSize,
+                           ds1.RasterYSize,
+                           1,
+                           gdal.GDT_Float32)
+
+    out_ds.SetGeoTransform(ds1.GetGeoTransform())
+    out_ds.SetProjection(ds1.GetProjection())
+
+    out_band = out_ds.GetRasterBand(1)
+    out_band.WriteArray(result1)
+    out_band.SetNoDataValue(np.nan)
+
+    result2 = band2 / cos_band
+    driver = gdal.GetDriverByName('GTiff')
+    out_ds = driver.Create(f"{VV_VH_incidence_path}/Gamma0_VH.tif",
+                           ds1.RasterXSize,
+                           ds1.RasterYSize,
+                           1,
+                           gdal.GDT_Float32)
+
+    out_ds.SetGeoTransform(ds1.GetGeoTransform())
+    out_ds.SetProjection(ds1.GetProjection())
+
+    out_band = out_ds.GetRasterBand(1)
+    out_band.WriteArray(result2)
+    out_band.SetNoDataValue(np.nan)
+
+    out_ds.FlushCache()
+    out_ds = None
+    ds1 = None
+    ds2 = None
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Download and process Sentinel-1 scenes.")
+    parser.add_argument("names", help="Comma-separated Sentinel-1 product names")
+    parser.add_argument("output_folder")
+    parser.add_argument("username", nargs="?", default="")
+    parser.add_argument("password", nargs="?", default="")
+    parser.add_argument("--scene-dir", action="store_true",
+                        help="write into OUTPUT_FOLDER itself (one scene) instead of OUTPUT_FOLDER/<name>/")
+    args = parser.parse_args(argv)
+    S1names = [name.strip().removesuffix(".SAFE") for name in args.names.split(",") if name.strip()]
+    if not S1names:
+        parser.error("At least one product name is required")
+    folder = os.path.abspath(os.path.expanduser(args.output_folder))
+    if args.scene_dir and len(S1names) != 1:
+        parser.error("--scene-dir takes exactly one product name")
+    username = args.username or os.environ.get("CDSE_USERNAME", "")
+    password = args.password or os.environ.get("CDSE_PASSWORD", "")
+    if not username or not password:
+        parser.error("Copernicus Data Space username and password are required")
+    os.makedirs(folder, exist_ok=True)
+    print(f"Processing: {S1names}")
+    failures = 0
+    for S1name in S1names:
+        workfolder = folder if args.scene_dir else os.path.join(folder, S1name)
+        os.makedirs(workfolder, exist_ok=True)
+
+        df = search_sentinel_with_S1name(S1name)
+        access_token = log_in(username, password)
+
+        if len(df) == 0:
+            print("No images found")
+            failures += 1
+        else:
+            for idx, row in df.iterrows():
+                try:
+                    start_time_each_image = datetime.datetime.now()
+                    ids = row["Id"]
+                    name = row["Name"]
+                    Sentinel_ori_dir = workfolder
+                    Sentinel_1_GRD_file = os.path.join(workfolder, f'{name}.zip')
+                    if not os.path.exists(Sentinel_1_GRD_file):
+                        # Log in inside the slot: a token expires after 10 min of waiting.
+                        with cdse_download_slot():
+                            access_token = log_in(username, password)
+                            download_Sentinel_with_ids_names(ids, name, Sentinel_ori_dir, access_token)
+                    else:
+                        # print("Product already downloaded.")
+                        pass
+
+                    print("Preprocessing SAR imagery...", end="", flush=True)
+                    process_snentinel_images(Sentinel_1_GRD_file, workfolder)
+                    incidence_process(workfolder)
+
+                    interval_time = datetime.datetime.now()
+                    print(f" completed in {interval_time - start_time_each_image}.")
+
+                except Exception as e:
+                    print(f"Error processing {name}: {e}")
+                    failures += 1
+                    continue
+
+    return 1 if failures else 0
 
 
-def preprocessing_complete(workfolder):
-    angle_paths = sorted(
-        glob.glob(os.path.join(workfolder, "*incidenceAngleFromEllipsoid.tif"))
-    )
-    paths = [
-        os.path.join(workfolder, "Gamma0_VV.tif"),
-        os.path.join(workfolder, "Gamma0_VH.tif"),
-        *angle_paths,
-    ]
-    return len(angle_paths) == 1 and all(valid_single_band_raster(p) for p in paths)
-
-
-def remove_incomplete_derivatives(workfolder):
-    patterns = (
-        "Gamma0_VV.tif", "Gamma0_VH.tif", "*.partial.tif",
-        "*VV_gamma0-elp.tif", "*VH_gamma0-elp.tif",
-        "*incidenceAngleFromEllipsoid.tif", "*localIncidenceAngle.tif",
-        "*_manifest.safe", "*_proc.xml",
-    )
-    for pattern in patterns:
-        for path in glob.glob(os.path.join(workfolder, pattern)):
-            if os.path.isfile(path):
-                os.remove(path)
-
-parser = argparse.ArgumentParser(
-    description="Download and preprocess one Sentinel-1 product by exact name."
-)
-parser.add_argument("s1_product_name")
-parser.add_argument("work_dir", help="Exact writable preprocessing directory.")
-args = parser.parse_args()
-
-S1name = args.s1_product_name.removesuffix(".SAFE")
-workfolder = os.path.abspath(os.path.expanduser(args.work_dir))
-username = os.environ.get("CDSE_USERNAME", "")
-password = os.environ.get("CDSE_PASSWORD", "")
-
-if not username or not password:
-    print("Copernicus Data Space username and password are required.")
-    sys.exit(1)
-
-os.makedirs(workfolder, exist_ok=True)
-if preprocessing_complete(workfolder):
-    print("Sentinel-1 preprocessing outputs already complete; reusing them.")
-    raise SystemExit(0)
-
-products = search_sentinel_with_S1name(S1name)
-if not products:
-    raise RuntimeError(f"Sentinel-1 product not found: {S1name}.SAFE")
-if len(products) > 1:
-    raise RuntimeError(f"Multiple catalogue products matched exact name: {S1name}")
-
-product = products[0]
-started = datetime.datetime.now()
-product_id = product["Id"]
-name = product["Name"]
-archive_path = os.path.join(workfolder, f"{name}.zip")
-remove_incomplete_derivatives(workfolder)
-if os.path.isfile(archive_path) and not zipfile.is_zipfile(archive_path):
-    print("Existing Sentinel-1 archive is incomplete; downloading it again.")
-    os.remove(archive_path)
-if not os.path.isfile(archive_path):
-    access_token = log_in(username, password)
-    download_Sentinel_with_ids_names(
-        product_id, name, workfolder, access_token
-    )
-
-print("Preprocessing SAR imagery...", end="", flush=True)
-process_snentinel_images(archive_path, workfolder)
-incidence_process(workfolder)
-if not preprocessing_complete(workfolder):
-    raise RuntimeError("Sentinel-1 preprocessing did not produce complete outputs")
-print(f" completed in {datetime.datetime.now() - started}.")
+if __name__ == "__main__":
+    sys.exit(main())

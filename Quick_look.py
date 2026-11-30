@@ -8,7 +8,7 @@ Three panels on the same Gamma0 VV (dB) background:
 
   python Quick_look.py <map.tif> <Gamma0_VV.tif> <out.png> [--title TITLE] [--max-dim 2400]
 
-<map.tif> is normally <prefix>_Morph_masked.tif; a plain Morph_final.tif (classes 0-5) also works,
+<map.tif> is normally result/<S1_NAME>_result.tif; a plain rapid/Morph_no_coh.tif (classes 0-5) also works,
 panel 3 then shows water only. VV must be on the same grid (RAPID output grid = input grid).
 """
 import argparse

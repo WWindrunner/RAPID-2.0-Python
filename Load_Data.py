@@ -193,8 +193,8 @@ def Load_Data(args):
         ds = normalize_inc(ds)
     else:
         print(
-            "[Load_Data] no inc_angle_path provided; assuming the input "
-            "Gamma0 power rasters are already incidence-angle normalized.",
+            "[Load_Data] Using the input Gamma0 as given (already normalized: "
+            "SNAP chain or run_scenes.sh input stage, or the user's own normalized tifs).",
             flush=True,
         )
 
@@ -262,9 +262,9 @@ def Load_Data(args):
     #)
 
     # Local incidence angle exclusion data
+    # Snow/ice, cloud and desert are not RAPID inputs: they are applied after RAPID by
+    # Post_masks/apply_masks.py (run_scenes.sh). RAPID excludes the LIA mask only.
     ds.lia = None
-    ds.desert_mask = None
-    ds.cloud_mask = None
 
     lia_path = getattr(args, "LIA_path", None)
     if lia_path is not None:
@@ -282,75 +282,6 @@ def Load_Data(args):
     else:
         print("[Load_Data] LIA exclusion disabled", flush=True)
 
-    # Snow/ice mask
-    ice_mask_path = getattr(args, "ice_mask_path", None)
-    if ice_mask_path is not None:
-        print(f"[Load_Data] reading ice/snow mask: {ice_mask_path}", flush=True)
-
-        if args.datamode == 'mem':
-            setattr(
-                ds,
-                'ice_mask',
-                ancillary().getLocalRaster(
-                    ice_mask_path,
-                    resampling="nearest"
-                ).squeeze()
-            )
-        else:
-            tempfileIce = (
-                ancillary(datamode=args.datamode).getLocalRaster(
-                    ice_mask_path,
-                    resampling="nearest"
-                )
-            )
-
-            setattr(
-                ds,
-                'ice_mask',
-                readhdf(tempfileIce.name, args.chunks).squeeze()
-            )
-
-            args.tempfiles.append(tempfileIce)
-
-        if hasattr(ds.ice_mask, "rechunk"):
-            ds.ice_mask = ds.ice_mask.rechunk(ds.img_lp.chunks)
-
-    # Persistent-cloud reference mask (saved for interpretation, not exclusion)
-    cloud_mask_path = getattr(args, "cloud_mask_path", None)
-    if cloud_mask_path is not None:
-        print(f"[Load_Data] reading cloud reference mask: {cloud_mask_path}", flush=True)
-        if args.datamode == 'mem':
-            ds.cloud_mask = ancillary().getLocalRaster(
-                cloud_mask_path, resampling="nearest"
-            ).squeeze()
-        else:
-            tempfileCloud = ancillary(datamode=args.datamode).getLocalRaster(
-                cloud_mask_path, resampling="nearest"
-            )
-            ds.cloud_mask = readhdf(tempfileCloud.name, args.chunks).squeeze()
-            args.tempfiles.append(tempfileCloud)
-        if hasattr(ds.cloud_mask, "rechunk"):
-            ds.cloud_mask = ds.cloud_mask.rechunk(ds.img_lp.chunks)
-
-    # Desert mask
-    desert_mask_path = getattr(args, "desert_mask_path", None)
-    if desert_mask_path is not None:
-        print(f"[Load_Data] reading desert mask: {desert_mask_path}", flush=True)
-
-        if args.datamode == 'mem':
-            ds.desert_mask = ancillary().getLocalRaster(
-                desert_mask_path, resampling="nearest"
-            ).squeeze()
-        else:
-            tempfileDesert = ancillary(datamode=args.datamode).getLocalRaster(
-                desert_mask_path, resampling="nearest"
-            )
-            ds.desert_mask = readhdf(tempfileDesert.name, args.chunks).squeeze()
-            args.tempfiles.append(tempfileDesert)
-
-        if hasattr(ds.desert_mask, "rechunk"):
-            ds.desert_mask = ds.desert_mask.rechunk(ds.img_lp.chunks)
-
     def canonical_binary_mask(mask):
         """Return uint8 0/1/255 while preserving unknown input pixels."""
         known = da.isfinite(mask) & ((mask == 0) | (mask == 1))
@@ -358,31 +289,9 @@ def Load_Data(args):
 
     if ds.lia is not None:
         ds.lia = canonical_binary_mask(ds.lia)
-    if hasattr(ds, "ice_mask") and ds.ice_mask is not None:
-        ds.ice_mask = canonical_binary_mask(ds.ice_mask)
-    if ds.cloud_mask is not None:
-        ds.cloud_mask = canonical_binary_mask(ds.cloud_mask)
-
-    if ds.desert_mask is not None:
-        raw_desert = ds.desert_mask
-        desert_known = (
-            da.isfinite(raw_desert)
-            & (raw_desert != 255)
-            & (raw_desert != -9999)
-            & da.isfinite(ds.land_cover)
-            & (ds.land_cover > 0)
-        )
-        ds.desert_mask = da.where(
-            desert_known,
-            (raw_desert > 0) & (ds.land_cover == 60),
-            np.uint8(255),
-        ).astype(np.uint8)
 
     masks_to_save = (
         (ds.lia, f"{args.granules}_LIA.tif"),
-        (getattr(ds, "ice_mask", None), f"{args.granules}_ice.tif"),
-        (ds.cloud_mask, f"{args.granules}_cloud.tif"),
-        (ds.desert_mask, f"{args.granules}_desert.tif"),
         # Ancillary layers used by morphology, saved for checking detections.
         (ds.land_cover, f"{args.granules}_LCC.tif"),
         (ds.water_occurrence, f"{args.granules}_occurrence.tif"),
@@ -392,7 +301,7 @@ def Load_Data(args):
             save_ancillary_tif(
                 mask,
                 args,
-                out_name=os.path.join("masks", filename),
+                out_name=filename,  # flat in <S1_NAME>/rapid/
                 dtype="uint8",
                 nodata=255,
             )
