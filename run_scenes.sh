@@ -4,9 +4,9 @@
 #   rapid  : RAPID.py -> <S1_NAME>/rapid/Morph_no_coh.tif
 #   post   : snow-possible map (GFS / ERA5), S2 latest-clear snow, desert mask, compactness
 #            -> <S1_NAME>/result/<S1_NAME>_result.tif + _quicklook.png
-# No waiting for coherence by default: flood in the desert mask is 200 (undetermined).
-# COHERENCE=true (or run_coherence.sh later) resolves it with Sentinel-1 coherence (HyP3)
-# -> <S1_NAME>_coh_result.tif.
+# The real-time result leaves flood in the desert mask as 200 (undetermined). The coherence
+# step (on by default, COHERENCE=true) then resolves it with Sentinel-1 coherence (HyP3) after
+# all scenes -> <S1_NAME>_coh_result.tif. COHERENCE=false skips it (run_coherence.sh can run it later).
 #
 #   OUTPUT_ROOT=/path/out bash run_scenes.sh <S1_NAME> [<S1_NAME> ...]
 #
@@ -25,8 +25,9 @@
 #   DESERT_MASK_VRT    global desert raster (VRT); unset = no desert step (warning)
 #   SNOW_MODEL=auto    auto: ERA5 when it covers the S1 hour (about 6 days behind), else GFS
 #                      (real time); gfs: always GFS
-#   COHERENCE=false    true: after all scenes, run run_coherence.sh on the completed ones
+#   COHERENCE=true     recommended: after all scenes, run run_coherence.sh on the completed ones
 #                      (Earthdata account with HyP3 credits, DESERT_MASK_VRT; waits for HyP3)
+#                      false: real-time result only
 #   S1PRO_ENV=s1pro  RAPID_ENV=RAPID_python   conda environments
 #   RAPID_SCRATCH_ROOT=${SLURM_TMPDIR:-/tmp}  RAPID / Dask temporary files
 #   SNAP_THREADS, SNAP_HEAP   optional SNAP limits (e.g. 16, 40G)
@@ -45,7 +46,7 @@ inc_name=${INC_ANGLE_NAME:-incidenceAngleFromEllipsoid.tif}
 orbit_direction=${ORBIT_DIRECTION:-}
 desert_vrt=${DESERT_MASK_VRT:-}
 snow_model=${SNOW_MODEL:-auto}
-coherence=${COHERENCE:-false}
+coherence=${COHERENCE:-true}
 s1pro_env=${S1PRO_ENV:-s1pro}
 rapid_env=${RAPID_ENV:-RAPID_python}
 scratch_root=${RAPID_SCRATCH_ROOT:-${SLURM_TMPDIR:-/tmp}}
@@ -58,7 +59,12 @@ case "${download_s1,,}" in true|1|yes) download_s1=true ;; false|0|no) download_
 case "$snow_model" in auto|gfs) ;; *) die "SNOW_MODEL must be auto or gfs." ;; esac
 case "${coherence,,}" in true|1|yes) coherence=true ;; false|0|no) coherence=false ;;
     *) die "COHERENCE must be true or false." ;; esac
-[[ "$coherence" == false || -n "$desert_vrt" ]] || die "COHERENCE=true needs DESERT_MASK_VRT."
+[[ "$coherence" == false || -n "$desert_vrt" ]] \
+    || die "The coherence step (COHERENCE=true, the default) needs DESERT_MASK_VRT; set COHERENCE=false to run without it."
+if [[ "$coherence" == true && -z "${EARTHDATA_TOKEN:-}" ]]; then
+    grep -qs "urs.earthdata.nasa.gov" "${HYP3_NETRC:-$HOME/.netrc}" \
+        || die "The coherence step (COHERENCE=true, the default) needs an Earthdata login: EARTHDATA_TOKEN or a urs.earthdata.nasa.gov entry in ~/.netrc. Set COHERENCE=false to run without it."
+fi
 output_root=$(realpath -m -- "$output_root")
 if [[ "$download_s1" == true ]]; then
     [[ -n "${CDSE_USERNAME:-}" && -n "${CDSE_PASSWORD:-}" ]] || die "Set CDSE_USERNAME and CDSE_PASSWORD."

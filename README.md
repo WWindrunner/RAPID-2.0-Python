@@ -5,24 +5,25 @@ RAPID (RAdar-Produced Inundation Diary) maps surface water and floods from Senti
 SAR images. You give it the names of Sentinel-1 GRD scenes (or your own Gamma0 tifs);
 for each scene it writes a classified flood map (GeoTIFF) and a quicklook (PNG).
 
-The default run is real time: it does not wait for reanalysis data or for Sentinel-1
-coherence. An optional coherence step can refine the result later (see
-[Coherence step](#coherence-step-optional-off-by-default)).
+Each scene first gets a real-time result. The coherence step, which is part of RAPID and
+on by default, then refines it with Sentinel-1 coherence (see
+[Coherence step](#4-coherence-step-on-by-default)). We recommend keeping it on; it can
+be turned off with `COHERENCE=false`.
 
 
 ## 1. What you need
 
 | Item | Needed for | Notes |
 |---|---|---|
-| Linux, Bash, conda (Miniconda / Miniforge) | everything | Tested on a Slurm HPC cluster |
+| Linux, Bash, conda (Miniconda / Miniforge) | everything | Slurm optional (see [Running without Slurm](#running-without-slurm)) |
 | ESA SNAP 12 with the Sentinel-1 Toolbox (`gpt` on `PATH`) | download mode | Preprocessing of the downloaded scene |
 | Copernicus Data Space (CDSE) account | download mode | Free: https://dataspace.copernicus.eu |
 | Global desert mask raster (VRT) | desert step | Available from the RAPID team (contact below); without it the desert step is skipped |
 | Internet access | everything | Ancillary data are downloaded on the fly (WorldCover, JRC water occurrence, Copernicus DEM, Sentinel-2, GFS / ERA5) |
-| NASA Earthdata account with ASF HyP3 credits | coherence step only | Free account: https://urs.earthdata.nasa.gov |
+| NASA Earthdata account with ASF HyP3 credits | coherence step (on by default) | Free account: https://urs.earthdata.nasa.gov |
 
 Computing resources, from our tests: one scene takes 1.5 to 2 hours with 16 CPU cores
-and 120 GB of memory, and about 3 to 5 GB of disk (see [Disk space](#6-disk-space-and-reruns)).
+and 120 GB of memory in a Slurm job (up to about 4 hours without Slurm), and about 3 to 5 GB of disk (see [Disk space](#6-disk-space-and-reruns)).
 
 
 ## 2. Installation
@@ -51,8 +52,8 @@ export CDSE_USERNAME=your_cdse_user
 export CDSE_PASSWORD=your_cdse_password
 ```
 
-For the coherence step only, add your Earthdata login to `~/.netrc` (or export an
-Earthdata token as `EARTHDATA_TOKEN`):
+For the coherence step (on by default), add your Earthdata login to `~/.netrc` (or export
+an Earthdata token as `EARTHDATA_TOKEN`):
 
 ```text
 machine urs.earthdata.nasa.gov login <earthdata_user> password <earthdata_password>
@@ -80,18 +81,21 @@ DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
 bash run_scenes.sh S1A_IW_GRDH_1SDV_20220501T001528_20220501T001603_043010_05229E_121A
 ```
 
+This needs the Earthdata login above, because the coherence step is on by default; add
+`COHERENCE=false` to get the real-time result only.
+
 Several scene names can be given; they are processed one after another, and a failed
 scene is reported without stopping the others. Each scene gets its own folder
 `OUTPUT_ROOT/<S1_NAME>/`, and the final map is `result/<S1_NAME>_result.tif`.
 
-For each scene, `run_scenes.sh` runs four stages:
+For each scene, `run_scenes.sh` runs these stages:
 
 | Stage | What happens | Folder |
 |---|---|---|
 | input | Download from CDSE and preprocessing with SNAP (or your own tifs), terrain-shadow mask | `input/` |
 | rapid | Water and flood classification | `rapid/` |
 | post | Snow / ice, desert and shape checks on the RAPID map; quicklook | `post/`, `result/` |
-| coherence (off by default) | Coherence-based refinement, see below | `coherence/`, `result/` |
+| coherence (on by default, after all scenes) | Coherence-based refinement, see below | `coherence/`, `result/` |
 
 ### Using your own SAR tifs
 
@@ -133,11 +137,21 @@ Normalization is proven correct in theory and in practice, so provide the incide
 angle when you have it. RAPID still runs and gives usable results without
 normalization in most cases.
 
+### Running without Slurm
+
+Slurm is not needed. On any Linux machine or server, run `bash run_scenes.sh` as in the
+Quick start (use `nohup` or `screen` for long runs). Without a Slurm allocation, RAPID
+runs its block processing one block at a time, and temporary files go to `/tmp` (set
+`RAPID_SCRATCH_ROOT` to use another disk). We tested this on two scenes: the
+results were identical to the Slurm runs, pixel for pixel, and a scene took 1.5 to 4
+hours instead of 1.5 hours.
+
 ### Running on a Slurm cluster
 
 `submit_script.sh` is a ready-to-edit `sbatch` script: set the two site paths
 (repository, conda), `OUTPUT_ROOT`, `DESERT_MASK_VRT` and the scene list, export the CDSE
-login in your shell, then `sbatch submit_script.sh`.
+login in your shell, then `sbatch submit_script.sh`. Inside a Slurm job, RAPID spreads
+its block processing over the allocated CPU cores.
 
 ### Options
 
@@ -152,7 +166,7 @@ All options are environment variables, set before `bash run_scenes.sh`:
 | `INPUT_ROOT` | none | Folder with your tifs, required when `DOWNLOAD_S1=false` |
 | `VV_NAME`, `VH_NAME`, `INC_ANGLE_NAME` | `Gamma0_VV.tif`, `Gamma0_VH.tif`, `incidenceAngleFromEllipsoid.tif` | File names inside `INPUT_ROOT/<S1_NAME>/` |
 | `ORBIT_DIRECTION` | automatic | `ASCENDING` / `DESCENDING`; only used if the orbit cannot be read from the product or catalogue |
-| `COHERENCE` | `false` | `true`: run the coherence step after all scenes (Earthdata account with HyP3 credits needed) |
+| `COHERENCE` | `true` | `true` (recommended): run the coherence step after all scenes (Earthdata account with HyP3 credits and `DESERT_MASK_VRT` needed); `false`: real-time result only |
 | `SNOW_MODEL` | `auto` | Weather model for the snow step: `auto` (ERA5 when available, else GFS) or `gfs` |
 | `S1PRO_ENV`, `RAPID_ENV` | `s1pro`, `RAPID_python` | Names of the two conda environments |
 | `RAPID_SCRATCH_ROOT` | `$SLURM_TMPDIR` or `/tmp` | Temporary files |
@@ -178,7 +192,7 @@ ERA5 is available, delete the scene's `post/` and `result/` folders and run
 `run_scenes.sh` again (only the post stage is rerun, which takes minutes).
 
 
-## 4. Coherence step (optional, off by default)
+## 4. Coherence step (on by default)
 
 Dry sand can look like water in SAR images. Without coherence, flood pixels inside the
 desert mask are therefore not removed but marked **200 (undetermined)**. The
@@ -186,20 +200,24 @@ coherence step uses Sentinel-1 interferometric coherence (how much the ground su
 changed between acquisitions) to decide them: dry (0), flood (kept), or still 200. It
 also removes flood patches whose surface clearly did not change.
 
-It is off by default because it needs an Earthdata account with ASF HyP3 credits, and it
-waits for HyP3 to process the jobs (usually 1 to 3 hours). It only does work for scenes
+The coherence step is part of RAPID, and we recommend it: without it, desert-region flood
+stays undetermined. It needs an Earthdata account with ASF HyP3 credits and the desert
+mask, and it waits for HyP3 to process the jobs (usually 1 to 3 hours). `run_scenes.sh`
+checks the Earthdata login and `DESERT_MASK_VRT` before it starts. It only does work for scenes
 that have flood inside the desert mask; for those, it submits one HyP3 job per Sentinel-1
 burst and image pair (8 to 78 jobs per scene in our tests, median 52). Jobs whose
 products are already on disk are never submitted again.
 
-Turn it on for the whole run:
+It runs after all scenes of a `run_scenes.sh` call. To skip it (real-time result only,
+no Earthdata account needed):
 
 ```bash
-COHERENCE=true OUTPUT_ROOT=/path/to/results DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
+COHERENCE=false OUTPUT_ROOT=/path/to/results DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
 bash run_scenes.sh S1_NAME_1 S1_NAME_2
 ```
 
-or run it later on scenes already processed (same `OUTPUT_ROOT` and `DESERT_MASK_VRT`):
+Scenes run with `COHERENCE=false` can get the coherence step later (same `OUTPUT_ROOT`
+and `DESERT_MASK_VRT`):
 
 ```bash
 OUTPUT_ROOT=/path/to/results DESERT_MASK_VRT=/path/to/global_desert_mask.vrt \
@@ -261,7 +279,9 @@ deleted:
 | `coherence/<S1_NAME>_coh.tif` | up to 2 GB | rerunning the coherence result quickly |
 
 When a stage fails, the scene is listed under `Failed scenes` with the stage name; the
-reason is in `OUTPUT_ROOT/<S1_NAME>/logs/<stage>.log`.
+reason is in `OUTPUT_ROOT/<S1_NAME>/logs/<stage>.log`. A short network outage while
+ancillary data are downloaded (e.g. `Could not resolve host`) is a common cause: run the
+same command again, and only the failed stage is redone.
 
 
 ## 7. Running RAPID.py alone (advanced)

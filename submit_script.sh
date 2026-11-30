@@ -21,8 +21,9 @@ export RAPID_ENV="RAPID_python"
 export OUTPUT_ROOT="/path/to/results"   # one folder per scene: OUTPUT_ROOT/<S1_NAME>/
 export DESERT_MASK_VRT="/path/to/global_desert_mask.vrt"
 # export SNOW_MODEL=gfs                 # default auto: ERA5 when available, else GFS (real time)
-export COHERENCE=false                  # true: coherence step after all scenes (Earthdata account
-                                        # with HyP3 credits; waits for HyP3, so allow more time)
+export COHERENCE=true                   # recommended: coherence step after all scenes (Earthdata
+                                        # account with HyP3 credits in ~/.netrc; waits for HyP3, so
+                                        # allow more time). false: real-time result only
 export RAPID_SCRATCH_ROOT="${SLURM_TMPDIR:-/tmp}"
 
 # Automatic download mode. Export CDSE_USERNAME and CDSE_PASSWORD in the
@@ -43,5 +44,5 @@ bash "$project_root/run_scenes.sh" "${scenes[@]}"
 #                                             # optionally, incidenceAngleFromEllipsoid.tif
 #                                             # (present: normalized + LIA mask; absent: taken as normalized)
 
-# Coherence later instead of COHERENCE=true (same OUTPUT_ROOT and DESERT_MASK_VRT):
+# With COHERENCE=false, coherence can be run later (same OUTPUT_ROOT and DESERT_MASK_VRT):
 # bash "$project_root/run_coherence.sh" "${scenes[@]}"

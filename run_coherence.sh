@@ -1,5 +1,5 @@
 #!/bin/bash
-# Optional coherence post-process, after run_scenes.sh. Resolves the desert-mask flood that
+# Coherence step, run by run_scenes.sh after all scenes (COHERENCE=true, the default), or on its own. Resolves the desert-mask flood that
 # the real-time result left as 200 with Sentinel-1 coherence (HyP3 burst InSAR, Earthdata
 # account with HyP3 credits needed), then removes highly coherent flood patches.
 #   coherence/: candidates.tif, bursts.json, hyp3/{event,baseline}/, <S1_NAME>_coh.tif,
