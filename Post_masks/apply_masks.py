@@ -62,6 +62,7 @@ import zipfile
 import numpy as np
 import rasterio
 from osgeo import gdal
+from rasterio.warp import transform_bounds
 from scipy import ndimage
 
 gdal.UseExceptions()
@@ -130,6 +131,8 @@ with rasterio.open(args.morph) as src:
     profile = src.profile.copy()
     rows, cols = src.height, src.width
     crs_wkt, (w, s, e, n) = src.crs.to_wkt(), tuple(src.bounds)
+    # the same box in degrees: the grid may be projected (e.g. UTM, bounds in metres)
+    lon_w, lat_s, lon_e, lat_n = transform_bounds(src.crs, "EPSG:4326", *src.bounds, densify_pts=21)
 flood = np.isin(res, FLOOD)
 out = res.copy()
 print(f"RAPID flood px: {flood.sum()}")
@@ -159,14 +162,22 @@ def ocean():
     ds = gdal.GetDriverByName("MEM").Create("", cols, rows, 1, gdal.GDT_Byte)
     ds.SetProjection(crs_wkt)
     ds.SetGeoTransform(profile["transform"].to_gdal())
-    gdal.Rasterize(ds, ocean_shp(), burnValues=[1], allTouched=False)
+    # clip the global layer to the scene first (1 degree margin): reprojecting the whole globe
+    # onto a projected grid such as UTM fails ("point outside of projection domain") and
+    # burns nothing
+    box = [max(lon_w - 1, -180), max(lat_s - 1, -90), min(lon_e + 1, 180), min(lat_n + 1, 90)]
+    clip = "/vsimem/apply_masks_ocean.gpkg"
+    gdal.VectorTranslate(clip, ocean_shp(), format="GPKG", spatFilter=box, clipSrc=box,
+                         geometryType="PROMOTE_TO_MULTI")
+    gdal.Rasterize(ds, clip, burnValues=[1], allTouched=False)
+    gdal.Unlink(clip)
     return ds.ReadAsArray() == 1
 
 
 def worldcover60():
     tiles = [f"{'N' if lat >= 0 else 'S'}{abs(lat):02d}{'E' if lon >= 0 else 'W'}{abs(lon):03d}"
-             for lat in range(int(np.floor(s / 3) * 3), int(np.ceil(n / 3) * 3), 3)
-             for lon in range(int(np.floor(w / 3) * 3), int(np.ceil(e / 3) * 3), 3)]
+             for lat in range(int(np.floor(lat_s / 3) * 3), int(np.ceil(lat_n / 3) * 3), 3)
+             for lon in range(int(np.floor(lon_w / 3) * 3), int(np.ceil(lon_e / 3) * 3), 3)]
     if args.worldcover_dir:
         import glob
         paths = []
