@@ -2,8 +2,8 @@
 
   python find_bursts.py <S1_GRD_NAME> <out.json> [lookback_days=40] [candidates.tif]
 
-With candidates.tif (EPSG:4326, 1 = candidate pixel), only bursts whose footprint
-contains at least one candidate pixel are kept.
+With candidates.tif (1 = candidate pixel, on the scene grid in any CRS), only bursts
+whose footprint contains at least one candidate pixel are kept.
 """
 import json
 import sys
@@ -31,11 +31,17 @@ if cand_path:
     import numpy as np
     import rasterio
     from rasterio.features import geometry_mask
+    from rasterio.warp import transform_geom
     with rasterio.open(cand_path) as src:
         cand = src.read(1) == 1
-        transform = src.transform
-    co = [b for b in co if (cand & geometry_mask([b.geometry], cand.shape, transform,
-                                                 invert=True)).any()]
+        transform, crs = src.transform, src.crs
+
+    def has_cand(b):
+        # burst footprints are lon/lat; the scene grid may be projected (e.g. UTM)
+        geom = transform_geom("EPSG:4326", crs, b.geometry) if crs else b.geometry
+        return (cand & geometry_mask([geom], cand.shape, transform, invert=True)).any()
+
+    co = [b for b in co if has_cand(b)]
     print(f"{len(co)} bursts contain candidate pixels")
 
 pairs = []

@@ -84,24 +84,86 @@ def direction_from_catalog(product_name):
 
 
 def resolve_orbit_direction(product_name, scene_dir, user_direction=None):
+    """Sentinel-1 orbit direction from the product, the catalogue or the user; None if unknown."""
     direction = direction_from_local_metadata(scene_dir)
     if direction:
         return direction
-    try:
-        direction = direction_from_catalog(product_name)
-    except (requests.RequestException, ValueError) as exc:
-        print(f"Copernicus orbit-direction lookup failed: {exc}")
-        direction = None
+    direction = None
+    if product_name.startswith("S1"):
+        try:
+            direction = direction_from_catalog(product_name)
+        except (requests.RequestException, ValueError) as exc:
+            print(f"Copernicus orbit-direction lookup failed: {exc}")
     if direction:
         return direction
     direction = normalize_orbit_direction(user_direction)
     if direction:
         print(f"Using user-provided orbit direction: {direction}")
-        return direction
-    raise ValueError(
-        "Orbit direction is required for LIA. Provide manifest.safe, the "
-        "original ZIP, catalogue access, or --orbit-direction ASCENDING/DESCENDING."
-    )
+    return direction
+
+
+def look_azimuth_from_incidence(inc, transform, crs):
+    """Bearing (degrees clockwise from north) from the ground towards the sensor.
+
+    The ellipsoid incidence angle grows away from the sensor across the swath, so the
+    sensor lies in the direction in which it decreases. Works for any sensor, heading
+    and look side (no orbit metadata needed).
+    """
+    step = max(1, max(inc.shape) // 2000)
+    sub = inc[::step, ::step]
+    x_spacing, y_spacing = pixel_spacing_meters(transform, crs, inc.shape[0])
+    d_row, d_col = np.gradient(sub)
+    d_east = d_col / (x_spacing[::step][:, np.newaxis] * step)
+    d_south = d_row / (y_spacing[::step][:, np.newaxis] * step)
+    ok = np.isfinite(d_east) & np.isfinite(d_south)
+    if ok.sum() < 100:
+        raise ValueError("Incidence-angle raster has too few valid pixels to find the look direction")
+    g_east, g_south = np.median(d_east[ok]), np.median(d_south[ok])
+    # degrees per km across the swath; S1 IW is about 0.06
+    strength = np.hypot(g_east, g_south) * 1000
+    if strength < 0.005:
+        raise ValueError(
+            f"Incidence angle barely changes across the scene ({strength:.4f} deg/km): "
+            "cannot find the look direction; set --orbit-direction"
+        )
+    # towards the sensor = minus the gradient; north component = +d/d(south)
+    return float(np.degrees(np.arctan2(-g_east, g_south)) % 360), float(strength)
+
+
+def lia_mask_from_raster(lia_path, out_path):
+    """Threshold a local-incidence-angle raster in degrees (e.g. from GAMMA) into the mask."""
+    with rasterio.open(lia_path) as src:
+        if src.crs is None:
+            raise ValueError(f"LIA raster has no CRS: {lia_path}")
+        lia = src.read(1, masked=True).astype(np.float32).filled(np.nan)
+        profile = src.profile
+    valid = np.isfinite(lia)
+    if not valid.any():
+        raise ValueError(f"LIA raster has no valid pixels: {lia_path}")
+    lo, hi = np.percentile(lia[valid], [1, 99])
+    print(f"LIA raster p1/p99: {lo:.2f} / {hi:.2f}")
+    if hi <= np.pi / 2 + 0.01:
+        raise ValueError(f"LIA raster looks like radians (p99 {hi:.3f}); provide degrees")
+    if hi > 180:
+        raise ValueError(f"LIA raster is not in degrees (p99 {hi:.1f}); check its scaling")
+    mask = np.full(lia.shape, MASK_NODATA, dtype=np.uint8)
+    mask[valid] = (lia[valid] > LIA_THRESHOLD_DEGREES).astype(np.uint8)
+    write_mask(out_path, mask, profile["crs"], profile["transform"],
+               lia_source=os.path.basename(lia_path))
+    print(f"LIA mask from {lia_path}: {100 * mask[valid].mean():.2f}% of valid pixels > "
+          f"{LIA_THRESHOLD_DEGREES:g} deg -> {out_path}")
+
+
+def write_mask(out_path, mask, crs, transform, **tags):
+    with rasterio.open(
+        out_path, "w", driver="GTiff", height=mask.shape[0], width=mask.shape[1],
+        count=1, dtype="uint8", crs=crs, transform=transform, nodata=MASK_NODATA,
+        compress="deflate", tiled=True, blockxsize=256, blockysize=256, BIGTIFF="IF_SAFER",
+    ) as dst:
+        dst.write(mask, 1)
+        dst.set_band_description(1, "local_incidence_angle_greater_than_50_degrees")
+        dst.update_tags(mask_semantics="0=keep,1=exclude,255=nodata",
+                        lia_threshold_degrees=LIA_THRESHOLD_DEGREES, **tags)
 
 
 def pixel_spacing_meters(transform, crs, rows):
@@ -248,11 +310,24 @@ parser.add_argument(
 )
 parser.add_argument(
     "--orbit-direction", choices=["ASCENDING", "DESCENDING", "A", "D"],
-    help="Fallback when orbit direction cannot be read or queried.",
+    help="Sentinel-1 only, rarely needed: used when the orbit direction cannot be read "
+         "from manifest.safe / the ZIP or the catalogue. Otherwise the look direction is "
+         "taken from the incidence-angle raster.",
+)
+parser.add_argument(
+    "--lia-raster",
+    help="Local incidence angle in degrees (e.g. from GAMMA). The mask is LIA > 50 on this "
+         "raster's grid; no DEM, incidence angle or orbit direction is needed.",
 )
 cli_args = parser.parse_args()
 
 S1name = cli_args.s1_product_name
+if cli_args.lia_raster:
+    out_dir = os.path.abspath(os.path.expanduser(cli_args.work_dir))
+    os.makedirs(out_dir, exist_ok=True)
+    lia_mask_from_raster(os.path.abspath(os.path.expanduser(cli_args.lia_raster)),
+                         os.path.join(out_dir, f"{S1name}_LIA.tif"))
+    raise SystemExit(0)
 path = os.path.abspath(os.path.expanduser(cli_args.work_dir))
 legacy_cli = cli_args.incidence_angle is None
 if legacy_cli:
@@ -351,7 +426,16 @@ inc_rad = np.deg2rad(inc)
 pass_dir = resolve_orbit_direction(
     S1name, metadata_dir, cli_args.orbit_direction
 )
-AZIMUTH = 282 if pass_dir == "ASCENDING" else 102
+if pass_dir:
+    AZIMUTH = 282 if pass_dir == "ASCENDING" else 102
+    azimuth_source = f"S1 {pass_dir.lower()}"
+else:
+    AZIMUTH, strength = look_azimuth_from_incidence(inc, transform, output_crs)
+    pass_dir = "unknown"
+    azimuth_source = "incidence-angle gradient"
+    print(f"Orbit direction unknown: look direction from the incidence-angle raster, "
+          f"sensor at {AZIMUTH:.1f} deg ({strength:.3f} deg/km across the swath)")
+print(f"Radar azimuth (towards the sensor): {AZIMUTH:.1f} deg ({azimuth_source})")
 azi_rad = np.deg2rad(AZIMUTH)
 
 inc_sin = np.sin(inc_rad)
@@ -370,31 +454,8 @@ valid = np.isfinite(dem) & np.isfinite(inc) & np.isfinite(lia)
 lia_mask = np.full(lia.shape, MASK_NODATA, dtype=np.uint8)
 lia_mask[valid] = (lia[valid] > LIA_THRESHOLD_DEGREES).astype(np.uint8)
 
-with rasterio.open(
-    LIA_path,
-    "w",
-    driver="GTiff",
-    height=lia.shape[0],
-    width=lia.shape[1],
-    count=1,
-    dtype="uint8",
-    crs=output_crs,
-    transform=transform,
-    nodata=MASK_NODATA,
-    compress="deflate",
-    tiled=True,
-    blockxsize=256,
-    blockysize=256,
-    BIGTIFF="IF_SAFER",
-) as dst:
-    dst.write(lia_mask, 1)
-    dst.set_band_description(1, "local_incidence_angle_greater_than_50_degrees")
-    dst.update_tags(
-        mask_semantics="0=keep,1=exclude,255=nodata",
-        lia_threshold_degrees=LIA_THRESHOLD_DEGREES,
-        orbit_direction=pass_dir,
-        radar_azimuth_degrees=AZIMUTH,
-    )
+write_mask(LIA_path, lia_mask, output_crs, transform, orbit_direction=pass_dir,
+           radar_azimuth_degrees=f"{AZIMUTH:.1f}", radar_azimuth_source=azimuth_source)
 
 # Preserve the SNAP DEM; only remove files created by the fallback.
 if not using_snap_dem:

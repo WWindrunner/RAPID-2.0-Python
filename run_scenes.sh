@@ -21,7 +21,12 @@
 #                      exists, VV / VH are normalized (divided by cos of the ellipsoid incidence
 #                      angle) into <S1_NAME>/input/ and the LIA mask is computed; otherwise VV / VH
 #                      are taken as already normalized and RAPID runs without the LIA mask.
-#   ORBIT_DIRECTION    ASCENDING / DESCENDING; LIA fallback when the orbit cannot be read or queried
+#   LIA_NAME           optional local incidence angle file (degrees, e.g. from GAMMA) inside
+#                      INPUT_ROOT/<S1_NAME>/: the LIA mask is LIA > 50 from it (no DEM or orbit
+#                      direction needed). Without it the LIA is computed from the incidence angle
+#                      and a DEM; the look direction comes from the S1 product or catalogue, or
+#                      from the incidence-angle raster itself (any sensor).
+#   ORBIT_DIRECTION    ASCENDING / DESCENDING; Sentinel-1 only, rarely needed (see cal_LIA.py)
 #   DESERT_MASK_VRT    global desert raster (VRT); unset = no desert step (warning)
 #   SNOW_MODEL=auto    auto: ERA5 when it covers the S1 hour (about 6 days behind), else GFS
 #                      (real time); gfs: always GFS
@@ -43,6 +48,7 @@ input_root=${INPUT_ROOT:-}
 vv_name=${VV_NAME:-Gamma0_VV.tif}
 vh_name=${VH_NAME:-Gamma0_VH.tif}
 inc_name=${INC_ANGLE_NAME:-incidenceAngleFromEllipsoid.tif}
+lia_name=${LIA_NAME:-}
 orbit_direction=${ORBIT_DIRECTION:-}
 desert_vrt=${DESERT_MASK_VRT:-}
 snow_model=${SNOW_MODEL:-auto}
@@ -98,20 +104,36 @@ stage_input() {  # sets vv, vh, lia
             "$I"/*_gamma0-rtc.tif "$I"/*_manifest.safe "$I"/*_proc.xml
     else
         local D=$input_root/$s
-        local uvv=$D/$vv_name uvh=$D/$vh_name inc=$D/$inc_name
+        local uvv=$D/$vv_name uvh=$D/$vh_name inc=$D/$inc_name ulia=""
         [[ -f $uvv && -f $uvh ]] || { echo "missing $uvv or $uvh"; return 1; }
+        if [[ -n $lia_name ]]; then
+            ulia=$D/$lia_name
+            [[ -f $ulia ]] || { echo "LIA_NAME set but $ulia is missing"; return 1; }
+        fi
         if [[ -f $inc ]]; then
-            vv=$I/Gamma0_VV.tif; vh=$I/Gamma0_VH.tif; lia=$I/${s}_LIA.tif
-            [[ -s $vv && -s $vh && -s $lia ]] && return 0
-            mkdir -p "$I"
+            vv=$I/Gamma0_VV.tif; vh=$I/Gamma0_VH.tif
+        else
+            echo "[$s] input: no $inc_name: VV/VH taken as normalized" | tee -a "$log"
+            vv=$uvv; vh=$uvh
+        fi
+        if [[ -z $ulia && ! -f $inc ]]; then
+            echo "[$s] input: no LIA file and no incidence angle: no LIA mask" | tee -a "$log"
+            return 0
+        fi
+        lia=$I/${s}_LIA.tif
+        [[ -s $vv && -s $vh && -s $lia ]] && return 0
+        mkdir -p "$I"
+        if [[ -f $inc ]]; then
             echo "[$s] input: normalizing the user's Gamma0 with $inc_name -> $I"
             py_s1 "$S1/normalize_gamma0.py" "$uvv" "$uvh" "$inc" "$I" >> "$log" 2>&1 || { echo "normalization failed"; return 1; }
+        fi
+        if [[ -n $ulia ]]; then
+            echo "[$s] input: LIA mask from $lia_name"
+            py_s1 "$S1/cal_LIA.py" "$s" "$I" --lia-raster "$ulia" >> "$log" 2>&1 || { echo "LIA failed"; return 1; }
+        else
             py_s1 "$S1/cal_LIA.py" "$s" "$I" --incidence-angle "$inc" --metadata-dir "$D" \
                 ${orbit_direction:+--orbit-direction "$orbit_direction"} >> "$log" 2>&1 || { echo "LIA failed"; return 1; }
             rm -f -- "$I/DEM_merged.tif"
-        else
-            echo "[$s] input: no $inc_name: VV/VH taken as normalized, no LIA mask" | tee -a "$log"
-            vv=$uvv; vh=$uvh
         fi
     fi
 }

@@ -61,6 +61,9 @@ def on_disk(products, kind, ref, sec):
 
 
 def submit(bursts, products, name):
+    if not bursts:
+        print("submitted 0 jobs; no bursts contain candidate pixels")
+        return
     todo = [(k, r, s) for k, r, s in wanted_pairs(bursts) if not on_disk(products, k, r, s)]
     if not todo:
         print("submitted 0 jobs; all pairs on disk")

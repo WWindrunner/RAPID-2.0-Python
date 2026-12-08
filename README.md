@@ -131,7 +131,15 @@ with the files in one folder per scene, named by the S1 product name:
   `<S1_NAME>/input/`, and the terrain-shadow (LIA) mask is computed (a Copernicus DEM is
   downloaded for it).
 - Without it: VV and VH are assumed to be normalized already and are used as they are;
-  RAPID runs without the terrain-shadow mask.
+  RAPID runs without the terrain-shadow mask, unless you give a LIA file (below).
+
+**Terrain-shadow (LIA) mask.** If your processor already gives the local incidence angle
+(e.g. GAMMA), set `LIA_NAME` to that file (in degrees): the mask is LIA > 50 taken from it,
+with no DEM download and no orbit information. Otherwise the LIA is computed from the
+incidence angle and a DEM. That needs the direction towards the sensor: for Sentinel-1 it
+is read from the product or the Copernicus catalogue, and if neither is available it is
+taken from the incidence-angle raster itself (the angle grows away from the sensor), which
+also works for other sensors such as RCM or RADARSAT-2.
 
 Normalization is proven correct in theory and in practice, so provide the incidence
 angle when you have it. RAPID still runs and gives usable results without
@@ -165,7 +173,8 @@ All options are environment variables, set before `bash run_scenes.sh`:
 | `CDSE_USERNAME`, `CDSE_PASSWORD` | none | CDSE login, required when `DOWNLOAD_S1=true` |
 | `INPUT_ROOT` | none | Folder with your tifs, required when `DOWNLOAD_S1=false` |
 | `VV_NAME`, `VH_NAME`, `INC_ANGLE_NAME` | `Gamma0_VV.tif`, `Gamma0_VH.tif`, `incidenceAngleFromEllipsoid.tif` | File names inside `INPUT_ROOT/<S1_NAME>/` |
-| `ORBIT_DIRECTION` | automatic | `ASCENDING` / `DESCENDING`; only used if the orbit cannot be read from the product or catalogue |
+| `LIA_NAME` | none | Local incidence angle file (degrees) inside `INPUT_ROOT/<S1_NAME>/`, e.g. from GAMMA; the LIA mask is taken from it |
+| `ORBIT_DIRECTION` | automatic | Sentinel-1 only, rarely needed: `ASCENDING` / `DESCENDING` when the orbit cannot be read from the product or catalogue; without it the look direction is taken from the incidence-angle raster |
 | `COHERENCE` | `true` | `true` (recommended): run the coherence step after all scenes (Earthdata account with HyP3 credits and `DESERT_MASK_VRT` needed); `false`: real-time result only |
 | `SNOW_MODEL` | `auto` | Weather model for the snow step: `auto` (ERA5 when available, else GFS) or `gfs` |
 | `S1PRO_ENV`, `RAPID_ENV` | `s1pro`, `RAPID_python` | Names of the two conda environments |
