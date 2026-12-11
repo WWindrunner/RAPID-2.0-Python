@@ -16,7 +16,6 @@ Band 2: age of that latest clear observation, 1..15 (same counting), for snow an
 no-snow alike; 0 where there is none (200 / 255 in band 1). A no-snow view 6-15 days
 old gives 116 plausible snow in apply_masks: snow may have fallen after it.
 """
-import re
 import sys
 import time
 from collections import defaultdict
@@ -28,6 +27,7 @@ import pystac_client
 import rasterio
 from osgeo import gdal
 from rasterio.warp import transform_bounds
+from scene_time import scene_time
 
 gdal.UseExceptions()
 NO_SNOW, CLOUD, NODATA = 0, 200, 255
@@ -50,7 +50,7 @@ with rasterio.open(ref_path) as ref:
         ref_invalid |= ~np.isfinite(ref_values)
     del ref_values
 
-day = datetime.strptime(re.search(r"_(\d{8})T\d{6}_", name).group(1), "%Y%m%d")
+day = scene_time(name).replace(hour=0, minute=0, second=0)
 start = day - timedelta(days=days - 1)
 catalog = pystac_client.Client.open(
     "https://planetarycomputer.microsoft.com/api/stac/v1",

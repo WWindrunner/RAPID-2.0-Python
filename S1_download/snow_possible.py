@@ -43,7 +43,6 @@ The last line printed is SNOW_POSSIBLE or SNOW_IMPOSSIBLE for the whole scene; w
 is SNOW_IMPOSSIBLE the S2 snow mask is not needed.
 """
 import os
-import re
 import sys
 import tempfile
 import time
@@ -59,6 +58,7 @@ import rasterio
 import xarray as xr
 from osgeo import gdal
 from rasterio.warp import transform_bounds
+from scene_time import scene_time
 
 gdal.UseExceptions()
 ERA5 = "gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
@@ -85,7 +85,7 @@ with rasterio.open(ref_path) as ref:
     profile = ref.profile.copy()
     ref_invalid = ref.read_masks(1) == 0
 
-when = datetime.strptime(re.search(r"_(\d{8}T\d{6})_", name).group(1), "%Y%m%dT%H%M%S")
+when = scene_time(name)
 hour = (when + timedelta(minutes=30)).replace(minute=0, second=0)  # nearest full hour
 
 
