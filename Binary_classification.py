@@ -217,6 +217,16 @@ def filter_windows_by_modeOcc(args, ds):
     nWindows = r0Sel.size
     print(f"detected {nWindows} initial windows for sampling")
 
+    if nWindows == 0:
+        # RAPID.py catches this, logs "[RAPID FAILED] <scene> at Binary_classification: ..."
+        # and records it in failed_scenes.jsonl
+        raise RuntimeError(
+            "no initial water sample: no window has more than "
+            f"{int(args.thMinSampleSize)} valid, non-ocean pixels with water occurrence >= "
+            f"{float(args.thOccLim[0]):g} (JRC Global Surface Water), so RAPID cannot fit "
+            "the water distribution for this scene"
+        )
+
     if nWindows < int(args.min_windowsWater):
         print("WARNING: insufficient initialization windows")
 

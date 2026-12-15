@@ -20,6 +20,9 @@ Desert changes flood pixels (classes 2-5) only; snow changes non-ocean water pix
 Desert: desert raster > 0 (nearest onto the grid) AND ESA WorldCover class 60 (local
 tiles from --worldcover-dir or RAPID_WORLDCOVER_DIR, missing tiles from the 2021 v200
 download; else the 2020 v100 download); "wc60" uses class 60 alone as a stand-in.
+A tile that does not exist (open ocean, HTTP 404) is skipped; a tile that cannot be checked
+after retries is skipped too, with an ERROR line in the log. No tile at all -> no desert pixels.
+Scenes across the 180 degree line are handled in two longitude pieces.
 Decided by S1 coherence alone (coh_loss.py output: baseline, event, loss):
     event > TH_LOW                  -> 0
     event <= TH_LOW, loss >= TH_D   -> flood class kept
@@ -56,6 +59,8 @@ nowhere needs no S2 snow mask at all (--snow may then be left out).
 import argparse
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -66,6 +71,10 @@ from rasterio.warp import transform_bounds
 from scipy import ndimage
 
 gdal.UseExceptions()
+# retry transient HTTP errors while reading WorldCover / ocean data over the network
+for _key, _value in (("GDAL_HTTP_MAX_RETRY", "3"), ("GDAL_HTTP_RETRY_DELAY", "5")):
+    if _key not in os.environ:
+        gdal.SetConfigOption(_key, _value)
 TH_LOW, TH_D = 0.5, 0.25
 FLOOD = (2, 3, 4, 5)
 PERMANENT = 1
@@ -133,16 +142,51 @@ with rasterio.open(args.morph) as src:
     crs_wkt, (w, s, e, n) = src.crs.to_wkt(), tuple(src.bounds)
     # the same box in degrees: the grid may be projected (e.g. UTM, bounds in metres)
     lon_w, lat_s, lon_e, lat_n = transform_bounds(src.crs, "EPSG:4326", *src.bounds, densify_pts=21)
+    geographic = src.crs.is_geographic
+
+
+def lon_pieces(west, east):
+    """Longitude ranges of the scene within -180..180. A scene across the 180 degree line comes
+    as west > east (projected grid, e.g. UTM 60 / 1) or with an edge beyond +-180 (lat/lon
+    grid); it is split into the part east of the line and the part west of it."""
+    if west > east:
+        return [(west, 180.0), (-180.0, east)]
+    if east > 180:
+        return [(west, 180.0), (-180.0, east - 360)]
+    if west < -180:
+        return [(west + 360, 180.0), (-180.0, east)]
+    return [(west, east)]
+
+
+LON_PIECES = lon_pieces(lon_w, lon_e)
+# Global lat/lon layers (desert raster, WorldCover, ocean) use -180..180. A lat/lon grid that
+# runs past +-180 is matched to them a second time, shifted by 360 degrees; the two results
+# cover different parts of the grid and are combined. Projected grids are reprojected by GDAL.
+GRID_SHIFTS = [0.0]
+if geographic and e > 180:
+    GRID_SHIFTS.append(-360.0)
+if geographic and w < -180:
+    GRID_SHIFTS.append(360.0)
+if len(LON_PIECES) > 1:
+    print(f"scene crosses the 180 degree line: longitude pieces {LON_PIECES}")
 flood = np.isin(res, FLOOD)
 out = res.copy()
 print(f"RAPID flood px: {flood.sum()}")
 
 
+def warp_to_grid(src, **kw):
+    """gdal.Warp onto the RAPID grid (once per GRID_SHIFTS entry); returns the arrays."""
+    return [gdal.Warp("", src, format="MEM", dstSRS=crs_wkt,
+                      outputBounds=(w + sh, s, e + sh, n), width=cols, height=rows,
+                      multithread=True, **kw).ReadAsArray()
+            for sh in GRID_SHIFTS]
+
+
 def desert_raster(path):
-    ds = gdal.Warp("", path, format="MEM", dstSRS=crs_wkt, outputBounds=(w, s, e, n),
-                   width=cols, height=rows, resampleAlg="near", multithread=True)
-    arr = ds.ReadAsArray()
-    return (arr > 0) & (arr != 255)
+    found = np.zeros((rows, cols), bool)
+    for arr in warp_to_grid(path, resampleAlg="near"):
+        found |= (arr > 0) & (arr != 255)
+    return found
 
 
 def ocean_shp():
@@ -159,25 +203,62 @@ def ocean_shp():
 
 
 def ocean():
-    ds = gdal.GetDriverByName("MEM").Create("", cols, rows, 1, gdal.GDT_Byte)
-    ds.SetProjection(crs_wkt)
-    ds.SetGeoTransform(profile["transform"].to_gdal())
-    # clip the global layer to the scene first (1 degree margin): reprojecting the whole globe
-    # onto a projected grid such as UTM fails ("point outside of projection domain") and
-    # burns nothing
-    box = [max(lon_w - 1, -180), max(lat_s - 1, -90), min(lon_e + 1, 180), min(lat_n + 1, 90)]
-    clip = "/vsimem/apply_masks_ocean.gpkg"
-    gdal.VectorTranslate(clip, ocean_shp(), format="GPKG", spatFilter=box, clipSrc=box,
-                         geometryType="PROMOTE_TO_MULTI")
-    gdal.Rasterize(ds, clip, burnValues=[1], allTouched=False)
-    gdal.Unlink(clip)
-    return ds.ReadAsArray() == 1
+    sea = np.zeros((rows, cols), bool)
+    t = profile["transform"]
+    for i, (pw, pe) in enumerate(LON_PIECES):
+        # clip the global layer to the scene first (1 degree margin): reprojecting the whole
+        # globe onto a projected grid such as UTM fails ("point outside of projection domain")
+        # and burns nothing
+        box = [max(pw - 1, -180), max(lat_s - 1, -90), min(pe + 1, 180), min(lat_n + 1, 90)]
+        clip = f"/vsimem/apply_masks_ocean_{i}.gpkg"
+        gdal.VectorTranslate(clip, ocean_shp(), format="GPKG", spatFilter=box, clipSrc=box,
+                             geometryType="PROMOTE_TO_MULTI")
+        for sh in GRID_SHIFTS:
+            ds = gdal.GetDriverByName("MEM").Create("", cols, rows, 1, gdal.GDT_Byte)
+            ds.SetProjection(crs_wkt)
+            ds.SetGeoTransform((t.c + sh, t.a, t.b, t.f, t.d, t.e))
+            gdal.Rasterize(ds, clip, burnValues=[1], allTouched=False)
+            sea |= ds.ReadAsArray() == 1
+        gdal.Unlink(clip)
+    return sea
+
+
+TILE_RETRY_WAIT = (5, 15, 45)  # seconds before each retry of a WorldCover tile check
+
+
+def tile_exists(path):
+    """True if the WorldCover tile exists. ESA has no tile over open ocean (HTTP 404). Any
+    other answer or a network error is retried; if it still fails, the tile is treated as
+    missing too, with an ERROR line in the log (the desert check is then incomplete there)."""
+    if not path.startswith("/vsicurl/"):
+        return os.path.exists(path)
+    url = path[len("/vsicurl/"):]
+    problem = None
+    for attempt in range(len(TILE_RETRY_WAIT) + 1):
+        if attempt:
+            time.sleep(TILE_RETRY_WAIT[attempt - 1])
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60):
+                return True
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                return False
+            problem = f"HTTP {err.code}"
+        except Exception as err:  # timeout, DNS or connection error
+            problem = f"{type(err).__name__}: {err}"
+    print(f"ERROR: WorldCover tile {url} could not be checked after {attempt + 1} tries "
+          f"({problem}); treated as missing, so desert flood in this tile is NOT tested",
+          flush=True)
+    return False
 
 
 def worldcover60():
-    tiles = [f"{'N' if lat >= 0 else 'S'}{abs(lat):02d}{'E' if lon >= 0 else 'W'}{abs(lon):03d}"
-             for lat in range(int(np.floor(lat_s / 3) * 3), int(np.ceil(lat_n / 3) * 3), 3)
-             for lon in range(int(np.floor(lon_w / 3) * 3), int(np.ceil(lon_e / 3) * 3), 3)]
+    lats = range(int(np.floor(lat_s / 3) * 3), int(np.ceil(lat_n / 3) * 3), 3)
+    tiles = []
+    for pw, pe in LON_PIECES:
+        tiles += [f"{'N' if lat >= 0 else 'S'}{abs(lat):02d}{'E' if lon >= 0 else 'W'}{abs(lon):03d}"
+                  for lat in lats
+                  for lon in range(int(np.floor(pw / 3) * 3), int(np.ceil(pe / 3) * 3), 3)]
     if args.worldcover_dir:
         import glob
         paths = []
@@ -189,12 +270,22 @@ def worldcover60():
     else:
         paths = [WC_URL.format(t) for t in tiles]
     # open ocean has no tile at all
-    paths = [p for p in paths if gdal.VSIStatL(p) is not None]
+    n_listed = len(paths)
+    paths = [p for p in paths if tile_exists(p)]
     print("WorldCover tiles:", paths)
-    ds = gdal.Warp("", paths, format="MEM", dstSRS=crs_wkt,
-                   outputBounds=(w, s, e, n), width=cols, height=rows,
-                   resampleAlg="mode", srcNodata=0, dstNodata=0, multithread=True)
-    return ds.ReadAsArray() == 60
+    wc60 = np.zeros((rows, cols), bool)
+    if not paths:
+        print(f"no usable WorldCover tile ({n_listed} listed: missing over open ocean, or not "
+              "checkable, see ERROR above): no desert pixels")
+        return wc60
+    try:
+        for arr in warp_to_grid(paths, resampleAlg="mode", srcNodata=0, dstNodata=0):
+            wc60 |= arr == 60
+    except RuntimeError as err:  # tiles listed but unreadable (network failure while reading)
+        print(f"ERROR: WorldCover tiles could not be read ({err}); desert flood is NOT tested "
+              "in this scene", flush=True)
+        wc60[:] = False
+    return wc60
 
 
 mask_profile = profile.copy()
