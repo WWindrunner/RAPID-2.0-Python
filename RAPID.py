@@ -627,6 +627,8 @@ def _make_single_pol_ds(ds_scene, pol):
         ds_pol.img_lp = ds_scene.img_lp
     elif pol == "VH":
         ds_pol.img_lp = ds_scene.img_cp
+        # VV of the same scene: VH sample windows are screened by their VV median
+        ds_pol.img_vv = ds_scene.img_lp
     else:
         raise ValueError(f"Unsupported pol: {pol}")
 
@@ -756,7 +758,11 @@ def Binary_classification_dualpol(args_scene, ds_scene):
         "pol_results": {}
     }
 
+    only_pol = os.environ.get("RAPID_ONLY_POL")
     for pol in ["VV", "VH"]:
+        if only_pol and pol != only_pol:
+            print(f"[Binary_classification_dualpol] RAPID_ONLY_POL={only_pol}: skip {pol}", flush=True)
+            continue
         print(f"[Binary_classification_dualpol] start {pol}", flush=True)
 
         args_pol = _make_pol_args(args_scene, pol)
@@ -926,7 +932,14 @@ def RAPID(*args, **kwargs):
         with Timer('TOTAL BC TIME'):
             scene_output = []
             for args_scene, ds_scene in scene_loaded:
+                # --strictSample true: exclude ocean and water connected to it from the water samples
+                if str(getattr(args_scene, "strictSample", False)).lower() in ("true", "1", "yes", "y"):
+                    args_scene, ds_scene = build_sample_exclusion(args_scene, ds_scene)
                 scene_output.append(Binary_classification_dualpol(args_scene, ds_scene))
+
+        if os.environ.get("RAPID_STOP_AFTER_SAMPLE") == "1":
+            print("[RAPID] RAPID_STOP_AFTER_SAMPLE=1: initial samples written, stopping", flush=True)
+            return
 
         stage = "Morph_proc_scene"
         with Timer('Morph_proc_scene'):

@@ -57,6 +57,42 @@ def _hist_peak(sample: np.ndarray, bin_width: float) -> float:
     return float(centers[int(np.argmax(pdf))])
 
 
+def build_sample_exclusion(args, ds):
+    """
+    Exclude from water sampling the ocean and every water body connected to it:
+    water = JRC occurrence > 0 (valid 1..100) or WorldCover permanent water (80);
+    connected components (8-neighbour) of water | ocean that contain any ocean pixel
+    are excluded. Sets ds.water_occurrence_sample (excluded -> 255, i.e. nodata) and
+    ds.sample_exclusion (bool). Used only by the three sampling steps.
+    """
+    from scipy import ndimage
+    from Load_Data import save_ancillary_tif
+    wo = np.asarray(ds.water_occurrence.compute() if hasattr(ds.water_occurrence, "compute") else ds.water_occurrence)
+    lcc = np.asarray(ds.land_cover.compute() if hasattr(ds.land_cover, "compute") else ds.land_cover)
+    if getattr(ds, "ocean_mask", None) is None:
+        ocean = np.zeros(wo.shape, bool)
+    else:
+        om = ds.ocean_mask.compute() if hasattr(ds.ocean_mask, "compute") else ds.ocean_mask
+        ocean = np.asarray(om) == 1
+    water = ((wo > 0) & (wo <= 100)) | (lcc == int(getattr(args, "codePW", 80)))
+    lab, n = ndimage.label(water | ocean, structure=np.ones((3, 3), bool))
+    touch = np.unique(lab[ocean & (lab > 0)])
+    excl = np.isin(lab, touch[touch > 0]) | ocean
+    print(f"[sample_exclusion] ocean px {int(ocean.sum())}, water px {int(water.sum())}, "
+          f"water px connected to ocean {int((water & excl & ~ocean).sum())}, "
+          f"water px kept for sampling {int((water & ~excl).sum())}", flush=True)
+    wo_s = np.where(excl, 255, wo).astype(wo.dtype)
+    chunks = ds.water_occurrence.chunks if hasattr(ds.water_occurrence, "chunks") else "auto"
+    ds.water_occurrence_sample = da.from_array(wo_s, chunks=chunks)
+    ds.sample_exclusion = excl
+    try:
+        save_ancillary_tif(excl, args, out_name=os.path.join("masks", f"{args.granules}_sample_exclusion.tif"),
+                           dtype="uint8", nodata=255)
+    except Exception as e:
+        print(f"[sample_exclusion] could not save tif: {e}", flush=True)
+    return args, ds
+
+
 def select_water_tiles(args, ds):
     """
     Dask-friendly version:
@@ -113,7 +149,7 @@ def select_water_tiles(args, ds):
             w = int(nCols[iC])
 
             # pull window into memory (numpy)
-            water_prob = ds.water_occurrence[row0:row0 + h, col0:col0 + w].compute()
+            water_prob = getattr(ds, "water_occurrence_sample", ds.water_occurrence)[row0:row0 + h, col0:col0 + w].compute()
             LCC = ds.land_cover[row0:row0 + h, col0:col0 + w].compute()
             I = ds.img_lp[row0:row0 + h, col0:col0 + w].compute()
             water_prob = water_prob.astype(np.float64, copy=False)
@@ -131,10 +167,22 @@ def select_water_tiles(args, ds):
                 continue
 
             I_dB = 10.0 * np.log10(I.astype(np.float64, copy=False))
+            # VH only: VV of the same window, used to screen the collected VH samples
+            # VV screen of VH windows: --thMedianCapVV, defaults to --thMedianCap (off when neither is given)
+            capVV = getattr(args, "thMedianCapVV", getattr(args, "thMedianCap", None))
+            VV_dB = None
+            if capVV is not None and getattr(ds, "img_vv", None) is not None:
+                Ivv = ds.img_vv[row0:row0 + h, col0:col0 + w].compute().astype(np.float64, copy=False)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    VV_dB = np.where(Ivv > 0, 10.0 * np.log10(Ivv), np.nan)
 
             thOcc[iR, iC] = th_high
             sample0 = None
             isSample0 = None
+            # median cap [dB]: once the window's sample median exceeds it,
+            # stop the iteration and discard the window (off unless --thMedianCap is given)
+            capDB = getattr(args, "thMedianCap", None)
+            discard = False
 
             while thOcc[iR, iC] > th_low:
                 isSample = basinMask & (water_prob >= thOcc[iR, iC])
@@ -144,6 +192,14 @@ def select_water_tiles(args, ds):
                         sample0 = I_dB[isSample]
                         isSample0 = isSample
                         medianWater[iR, iC] = float(np.median(sample0))
+                        if capDB is not None and medianWater[iR, iC] > float(capDB):
+                            discard = True
+                            break
+                        if VV_dB is not None and capVV is not None and \
+                                float(np.nanmedian(VV_dB[isSample])) > float(capVV):
+                            args.nCapDiscardVV = getattr(args, "nCapDiscardVV", 0) + 1
+                            discard = True
+                            break
                     thOcc[iR, iC] -= 1
                     continue
 
@@ -161,10 +217,24 @@ def select_water_tiles(args, ds):
                     else:
                         sample0 = I_dB[isSample]
                         isSample0 = isSample
+                        if capDB is not None and float(np.median(sample0)) > float(capDB):
+                            discard = True
+                            break
+                        if VV_dB is not None and capVV is not None and \
+                                float(np.nanmedian(VV_dB[isSample])) > float(capVV):
+                            args.nCapDiscardVV = getattr(args, "nCapDiscardVV", 0) + 1
+                            discard = True
+                            break
 
                 thOcc[iR, iC] -= 1
 
-            if sample0 is not None and sample0.size > 0:
+            if discard:
+                nCapDiscard = getattr(args, "nCapDiscard", 0) + 1
+                args.nCapDiscard = nCapDiscard
+                medianWater[iR, iC] = np.nan
+                stdWater[iR, iC] = np.nan
+                thOcc[iR, iC] = np.nan
+            elif sample0 is not None and sample0.size > 0:
                 modeOcc[iR, iC] = _mode_0_100_int(water_prob[isSample0])
                 peakWater[iR, iC] = _hist_peak(sample0, float(args.binWidthInit))
                 stdWater[iR, iC] = float(np.std(sample0, ddof=1))
@@ -174,6 +244,13 @@ def select_water_tiles(args, ds):
     if getattr(args, "showProg", False):
         print()
 
+    if getattr(args, "thMedianCap", None) is not None or getattr(args, "thMedianCapVV", None) is not None:
+        print(f"[select_water_tiles] windows discarded by median cap "
+              f"{getattr(args, 'thMedianCap', None)} dB: {getattr(args, 'nCapDiscard', 0)}", flush=True)
+        print(f"[select_water_tiles] of these, discarded by VV median of the VH samples > "
+              f"{getattr(args, 'thMedianCapVV', getattr(args, 'thMedianCap', None))} dB: {getattr(args, 'nCapDiscardVV', 0)}", flush=True)
+    args.nCapDiscard = 0
+    args.nCapDiscardVV = 0
     maskTiles = np.isfinite(thOcc)
     r_idx, c_idx = np.where(maskTiles)
 
@@ -296,7 +373,7 @@ def _solve_gaussian_intersection(w1, mu1, s1, w2, mu2, s2):
     return r1 if abs(r1-mid) < abs(r2-mid) else r2
 
 
-def threshold_gmm_window(I_lin, probW, thProb, waterOnly=False):
+def threshold_gmm_window(I_lin, probW, thProb, waterOnly=False, excl=None):
     """
     Equivalent to thresholdGMM(filePol,fileProb,thProb,r0,c0,nRows,nCols,waterOnly,false)
     but takes arrays already cropped to one window.
@@ -334,7 +411,11 @@ def threshold_gmm_window(I_lin, probW, thProb, waterOnly=False):
         colLeft = max(0, minCol - hW)
         colRight = min(I.shape[1] - 1, maxCol + hW)
         I0 = I[rowTop:rowBtm+1, colLeft:colRight+1]
-        vec = I0[np.isfinite(I0) & (~np.isinf(I0)) & (I0 > 0)]
+        valid0 = np.isfinite(I0) & (~np.isinf(I0)) & (I0 > 0)
+        if excl is not None:
+            # strict sampling: drop ocean / ocean-connected water from the GMM box
+            valid0 = valid0 & ~np.asarray(excl)[rowTop:rowBtm+1, colLeft:colRight+1]
+        vec = I0[valid0]
     else:
         vec = I[basinMask]
 
@@ -444,7 +525,12 @@ def run_init_bimodality_dask(args, ds):
     c_max = int((c0s + ncs).max())
 
     img_bbox = ds.img_lp[r_min:r_max, c_min:c_max].compute()
-    wo_bbox = ds.water_occurrence[r_min:r_max, c_min:c_max].compute()
+    wo_bbox = getattr(ds, "water_occurrence_sample", ds.water_occurrence)[r_min:r_max, c_min:c_max].compute()
+    excl_all = getattr(ds, "sample_exclusion", None)
+    excl_bbox = None if excl_all is None else np.asarray(excl_all)[r_min:r_max, c_min:c_max]
+    strict = str(getattr(args, "strictSample", False)).lower() in ("true", "1", "yes", "y")
+    nWinExcl = 0
+    print(f"[run_init_bimodality] strictSample={strict}", flush=True)
 
     print("[run_init_bimodality] start serial windows (NO DASK)", flush=True)
     import time
@@ -469,9 +555,13 @@ def run_init_bimodality_dask(args, ds):
         cc0 = c0 - c_min
         I_lin = img_bbox[rr0:rr0+nRows, cc0:cc0+nCols]
         probW = wo_bbox [rr0:rr0+nRows, cc0:cc0+nCols]
+        excl_w = None if excl_bbox is None else excl_bbox[rr0:rr0+nRows, cc0:cc0+nCols]
+        if excl_w is not None and excl_w.any():
+            nWinExcl += 1
 
         t_g0 = time.perf_counter()
-        Iu, pc, mu, sigma, RH = threshold_gmm_window(I_lin, probW, thOcc, waterOnly=False)
+        Iu, pc, mu, sigma, RH = threshold_gmm_window(I_lin, probW, thOcc, waterOnly=False,
+                                                     excl=excl_w if strict else None)
         t_g1 = time.perf_counter()
 
         t_v0 = time.perf_counter()
@@ -531,6 +621,8 @@ def run_init_bimodality_dask(args, ds):
     #           f"size={r['nRows']}x{r['nCols']} r0,c0=({r['r0']},{r['c0']}) thOcc={r['thOcc']:.3f}",
     #           flush=True)
 
+    print(f"[run_init_bimodality] windows containing excluded (ocean / ocean-connected) pixels: "
+          f"{nWinExcl}/{nWindows}; excluded from GMM: {strict}", flush=True)
     Iu = np.full((nWindows,), np.nan, dtype=np.float64)
     RH = np.full((nWindows,), np.nan, dtype=np.float64)
     AD = np.full((nWindows,), np.nan, dtype=np.float64)
@@ -807,7 +899,7 @@ def createSampleMapSBA(
 
             # slice from dask arrays -> numpy
             I_view = ds.img_lp[rr:rr + hh, cc:cc + ww]
-            water_view = ds.water_occurrence[rr:rr + hh, cc:cc + ww]
+            water_view = getattr(ds, "water_occurrence_sample", ds.water_occurrence)[rr:rr + hh, cc:cc + ww]
             I, water_prob = dask.compute(I_view, water_view)
 
             # MATLAB condition: water_prob > thProb(w) & I>0 & I_dB < Iu(w)
@@ -1467,6 +1559,9 @@ def Binary_classification(args, ds):
 
         # optimizeDist6 uses SBA windows
         args, ds = optimizeDist6(args, ds)
+        if os.environ.get("RAPID_STOP_AFTER_SAMPLE") == "1":
+            print("[Binary_classification] RAPID_STOP_AFTER_SAMPLE=1: stop after initial samples", flush=True)
+            return args, ds
 
         # -------------------------------------------------
         # Part 2) dist_th windows
