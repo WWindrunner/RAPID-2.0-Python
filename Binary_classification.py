@@ -57,6 +57,32 @@ def _hist_peak(sample: np.ndarray, bin_width: float) -> float:
     return float(centers[int(np.argmax(pdf))])
 
 
+# Low-incidence switch (sample_mask.py): when on, a sample window whose water median gets brighter than
+# TH_MEDIAN_CAP_DB is discarded (VH windows also when the VV median of the same pixels is).
+TH_MEDIAN_CAP_DB = -11.0
+# Fewer sample windows than this -> no classification; RAPID.py writes the permanent-water (LCC 80) result.
+MIN_WINDOWS_PW = 5
+
+
+class FewWindowsPW(Exception):
+    """Too few water-sample windows: RAPID.py writes the permanent-water (LCC 80) result for the scene."""
+
+
+def _over_cap(sample_dB, VV_dB, isSample, args, cap_on):
+    """True (and counted) when the window's sample median, or for VH the VV median, exceeds the cap.
+    cap_on: low-incidence switch (sample_mask.mode() != "old")."""
+    if not cap_on:
+        return False
+    if float(np.median(sample_dB)) > TH_MEDIAN_CAP_DB:
+        args.nCapDiscard = getattr(args, "nCapDiscard", 0) + 1
+        return True
+    if VV_dB is not None and float(np.nanmedian(VV_dB[isSample])) > TH_MEDIAN_CAP_DB:
+        args.nCapDiscard = getattr(args, "nCapDiscard", 0) + 1
+        args.nCapDiscardVV = getattr(args, "nCapDiscardVV", 0) + 1
+        return True
+    return False
+
+
 def select_water_tiles(args, ds):
     """
     Dask-friendly version:
@@ -80,6 +106,9 @@ def select_water_tiles(args, ds):
       args.r0, args.c0, args.nRows, args.nCols  (0-based tiles)
       args.showProg (optional)
     """
+    import sample_mask
+    cap_on = sample_mask.mode() != "old"
+
 
     # tiles (0-based)
     r0 = _first_col(args.r0)
@@ -120,8 +149,10 @@ def select_water_tiles(args, ds):
             water_prob[water_prob >= 255] = np.nan
 
             # ocean mask is optional: if ds.ocean_mask missing, treat as all non-ocean
-            if hasattr(ds, "ocean_mask") and ds.ocean_mask is not None:
-                isOcean = ds.ocean_mask[row0:row0 + h, col0:col0 + w].compute()
+            # with the low-incidence switch on, the sampling ocean mask (sample_mask.py) replaces it here
+            _om = ds.sample_mask if getattr(ds, "sample_mask", None) is not None else getattr(ds, "ocean_mask", None)
+            if _om is not None:
+                isOcean = _om[row0:row0 + h, col0:col0 + w].compute()
                 basinMask = (isOcean != 1)
             else:
                 basinMask = np.ones_like(I, dtype=bool)
@@ -131,10 +162,17 @@ def select_water_tiles(args, ds):
                 continue
 
             I_dB = 10.0 * np.log10(I.astype(np.float64, copy=False))
+            # VH windows: also screened by the VV median of the same sample pixels (switch on only)
+            VV_dB = None
+            if cap_on and getattr(ds, "img_vv", None) is not None:
+                Ivv = ds.img_vv[row0:row0 + h, col0:col0 + w].compute().astype(np.float64, copy=False)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    VV_dB = np.where(Ivv > 0, 10.0 * np.log10(Ivv), np.nan)
 
             thOcc[iR, iC] = th_high
             sample0 = None
             isSample0 = None
+            discard = False
 
             while thOcc[iR, iC] > th_low:
                 isSample = basinMask & (water_prob >= thOcc[iR, iC])
@@ -144,6 +182,9 @@ def select_water_tiles(args, ds):
                         sample0 = I_dB[isSample]
                         isSample0 = isSample
                         medianWater[iR, iC] = float(np.median(sample0))
+                        if _over_cap(sample0, VV_dB, isSample, args, cap_on):
+                            discard = True
+                            break
                     thOcc[iR, iC] -= 1
                     continue
 
@@ -161,10 +202,17 @@ def select_water_tiles(args, ds):
                     else:
                         sample0 = I_dB[isSample]
                         isSample0 = isSample
+                        if _over_cap(sample0, VV_dB, isSample, args, cap_on):
+                            discard = True
+                            break
 
                 thOcc[iR, iC] -= 1
 
-            if sample0 is not None and sample0.size > 0:
+            if discard:
+                medianWater[iR, iC] = np.nan
+                stdWater[iR, iC] = np.nan
+                thOcc[iR, iC] = np.nan
+            elif sample0 is not None and sample0.size > 0:
                 modeOcc[iR, iC] = _mode_0_100_int(water_prob[isSample0])
                 peakWater[iR, iC] = _hist_peak(sample0, float(args.binWidthInit))
                 stdWater[iR, iC] = float(np.std(sample0, ddof=1))
@@ -174,6 +222,12 @@ def select_water_tiles(args, ds):
     if getattr(args, "showProg", False):
         print()
 
+    if cap_on:
+        print(f"[select_water_tiles] windows discarded by the median cap {TH_MEDIAN_CAP_DB:g} dB: "
+              f"{getattr(args, 'nCapDiscard', 0)} (of these by the VV median of VH samples: {getattr(args, 'nCapDiscardVV', 0)})",
+              flush=True)
+    args.nCapDiscard = 0
+    args.nCapDiscardVV = 0
     maskTiles = np.isfinite(thOcc)
     r_idx, c_idx = np.where(maskTiles)
 
@@ -217,18 +271,12 @@ def filter_windows_by_modeOcc(args, ds):
     nWindows = r0Sel.size
     print(f"detected {nWindows} initial windows for sampling")
 
-    if nWindows == 0:
-        # RAPID.py catches this, logs "[RAPID FAILED] <scene> at Binary_classification: ..."
-        # and records it in failed_scenes.jsonl
-        raise RuntimeError(
-            "no initial water sample: no window has more than "
-            f"{int(args.thMinSampleSize)} valid, non-ocean pixels with water occurrence >= "
-            f"{float(args.thOccLim[0]):g} (JRC Global Surface Water), so RAPID cannot fit "
-            "the water distribution for this scene"
-        )
-
     if nWindows < int(args.min_windowsWater):
         print("WARNING: insufficient initialization windows")
+
+    if nWindows < MIN_WINDOWS_PW:
+        # RAPID.py catches this and writes the permanent-water (LCC 80) result instead of classifying
+        raise FewWindowsPW(f"{nWindows} initial water-sample windows (< {MIN_WINDOWS_PW})")
 
     if nWindows > int(args.rec_windowsWater):
         th_low, th_high = float(args.thOccLim[0]), float(args.thOccLim[1])
@@ -454,6 +502,9 @@ def run_init_bimodality_dask(args, ds):
     c_max = int((c0s + ncs).max())
 
     img_bbox = ds.img_lp[r_min:r_max, c_min:c_max].compute()
+    import sample_mask  # low-incidence switch: the sampling ocean mask is left out of the per-window GMM
+    if sample_mask.mode() == "all" and getattr(ds, "sample_mask", None) is not None:
+        img_bbox = np.where(np.asarray(ds.sample_mask[r_min:r_max, c_min:c_max].compute()) == 1, 0, img_bbox)
     wo_bbox = ds.water_occurrence[r_min:r_max, c_min:c_max].compute()
 
     print("[run_init_bimodality] start serial windows (NO DASK)", flush=True)
@@ -604,8 +655,8 @@ def categorize_water_classes(args, ds):
     peak = np.asarray(ds.peakWater).reshape(-1, 1)
     nWaterClasses = int(getattr(args, "nWaterClasses", 5))
 
-    if peak.shape[0] == 0:
-        raise RuntimeError("No windows left before kmeans categorization.")
+    if peak.shape[0] < MIN_WINDOWS_PW:
+        raise FewWindowsPW(f"{peak.shape[0]} water-sample windows left before kmeans (< {MIN_WINDOWS_PW})")
 
     nWaterClasses = min(nWaterClasses, peak.shape[0], np.unique(peak).size)
     if nWaterClasses < 1:
@@ -831,6 +882,9 @@ def createSampleMapSBA(
             I_dB[valid_I] = 10.0 * np.log10(I[valid_I])
 
             isSample = (water_prob > float(thProb[w])) & valid_I & (I_dB < float(Iu[w]))
+            import sample_mask  # low-incidence switch: the sampling ocean mask is left out of the sample pixels
+            if sample_mask.mode() == "all" and getattr(ds, "sample_mask", None) is not None:
+                isSample &= np.asarray(ds.sample_mask[rr:rr + hh, cc:cc + ww].compute()) != 1
 
             if np.any(isSample):
                 pol_list.append(I[isSample].astype(np.float64, copy=False))

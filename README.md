@@ -145,6 +145,17 @@ Normalization is proven correct in theory and in practice, so provide the incide
 angle when you have it. RAPID still runs and gives usable results without
 normalization in most cases.
 
+**Low incidence angles (e.g. RADARSAT-2, RCM).** At low incidence angles calm water
+can be brighter than land and wind-roughened sea water near the coast spoils the
+initial water sample. When the scene's smallest ellipsoid incidence angle is below
+20 deg, RAPID therefore (1) leaves the ocean and the water connected to it within
+10 km of the ocean (JRC occurrence > 0 or WorldCover permanent water) out of the
+initial water sample, and (2) drops sample windows whose water median is brighter
+than -11 dB. Sentinel-1 IW (about 29-46 deg) never switches this on, so its results
+are unchanged. The angle comes from the incidence-angle raster (SNAP chain or
+`INC_ANGLE_NAME`); without it the switch stays off. `RAPID_SAMPLE_MASK=old|all`
+forces it off or on.
+
 ### Running without Slurm
 
 Slurm is not needed. On any Linux machine or server, run `bash run_scenes.sh` as in the
@@ -176,6 +187,7 @@ All options are environment variables, set before `bash run_scenes.sh`:
 | `LIA_NAME` | none | Local incidence angle file (degrees) inside `INPUT_ROOT/<S1_NAME>/`, e.g. from GAMMA; the LIA mask is taken from it |
 | `ORBIT_DIRECTION` | automatic | Sentinel-1 only, rarely needed: `ASCENDING` / `DESCENDING` when the orbit cannot be read from the product or catalogue; without it the look direction is taken from the incidence-angle raster |
 | `COHERENCE` | `true` | `true` (recommended): run the coherence step after all scenes (Earthdata account with HyP3 credits and `DESERT_MASK_VRT` needed); `false`: real-time result only |
+| `RAPID_SAMPLE_MASK` | `auto` | Low-incidence switch: `auto` = on when the smallest incidence angle is below 20 deg; `old` = always off; `all` = always on |
 | `SNOW_MODEL` | `auto` | Weather model for the snow step: `auto` (ERA5 when available, else GFS) or `gfs` |
 | `S1PRO_ENV`, `RAPID_ENV` | `s1pro`, `RAPID_python` | Names of the two conda environments |
 | `RAPID_SCRATCH_ROOT` | `$SLURM_TMPDIR` or `/tmp` | Temporary files |
@@ -241,8 +253,8 @@ The real-time result is kept; the coherence result is written next to it as
 
 ```text
 OUTPUT_ROOT/<S1_NAME>/
-├── input/        Gamma0_VV.tif, Gamma0_VH.tif (normalized), <S1_NAME>_LIA.tif
-│                 (only when downloaded or normalized by RAPID)
+├── input/        Gamma0_VV.tif, Gamma0_VH.tif (normalized), <S1_NAME>_LIA.tif,
+│                 incidence_min_deg.txt (only when downloaded or normalized by RAPID)
 ├── rapid/        Morph_no_coh.tif (RAPID map before the post-process), WorldCover,
 │                 water-occurrence and terrain-shadow masks, TempPol_VV/, TempPol_VH/
 ├── post/         snow-possible map, Sentinel-2 snow map, desert mask of the scene
@@ -265,6 +277,10 @@ Classes of `<S1_NAME>_result.tif` and `<S1_NAME>_coh_result.tif`:
 | 200 | undetermined: flood inside the desert mask, not confirmed by coherence (always 200 without the coherence step) |
 | 250 | water where snow could not be checked: Sentinel-2 was cloudy on every day |
 | 255 | no data |
+
+If fewer than 5 windows with a usable water sample are found, RAPID does not classify
+the scene: `Morph_no_coh.tif` is then the permanent water of the land cover (WorldCover
+class 80 = 1, else 0), the log says `[RAPID PW RESULT]`, and the post-process runs as usual.
 
 The quicklook has three panels: SAR image (VV, dB) | water (classes 1-5) on the image |
 all classes on the image. More on the post-process rules:

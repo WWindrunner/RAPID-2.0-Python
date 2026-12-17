@@ -620,6 +620,8 @@ def _make_single_pol_ds(ds_scene, pol):
         ds_pol.img_lp = ds_scene.img_lp
     elif pol == "VH":
         ds_pol.img_lp = ds_scene.img_cp
+        # VV of the same scene: with the low-incidence switch, VH sample windows are also screened by their VV median
+        ds_pol.img_vv = ds_scene.img_lp
     else:
         raise ValueError(f"Unsupported pol: {pol}")
 
@@ -727,6 +729,19 @@ def _load_sigma2_cache(args_pol):
         if "sigma2" not in data:
             raise ValueError(f"Invalid sigma2 cache (missing sigma2): {cache_file}")
         return np.asarray(data["sigma2"], dtype=np.float64).reshape(-1)
+
+
+def write_pw_result(args_scene, ds_scene, reason):
+    """Too few water-sample windows: the scene result is the permanent water of the land cover
+    (LCC 80 -> class 1, other valid pixels 0, invalid SAR pixels 255), written where Morph would write it."""
+    from Load_Data import save_ancillary_tif
+    _np = lambda a: np.asarray(a.compute() if hasattr(a, "compute") else a).squeeze()
+    img = _np(ds_scene.img_lp)
+    lcc = _np(ds_scene.land_cover)
+    out = np.where(np.isfinite(img) & (img > 0), (lcc == int(getattr(args_scene, "codePW", 80))).astype(np.uint8), 255)
+    save_ancillary_tif(out.astype(np.uint8), args_scene, out_name="Morph_no_coh.tif", dtype="uint8", nodata=255)
+    print(f"[RAPID PW RESULT] {args_scene.granules}: {reason}; no classification, result = permanent water "
+          f"(land cover 80): {int((out == 1).sum())} px", flush=True)
 
 
 @tim
@@ -927,7 +942,10 @@ def RAPID(*args, **kwargs):
         with Timer('TOTAL BC TIME'):
             scene_output = []
             for args_scene, ds_scene in scene_loaded:
-                scene_output.append(Binary_classification_dualpol(args_scene, ds_scene))
+                try:
+                    scene_output.append(Binary_classification_dualpol(args_scene, ds_scene))
+                except FewWindowsPW as exc:
+                    write_pw_result(args_scene, ds_scene, str(exc))
 
         stage = "Morph_proc_scene"
         with Timer('Morph_proc_scene'):

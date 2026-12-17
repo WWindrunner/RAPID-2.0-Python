@@ -27,6 +27,10 @@
 #                      and a DEM; the look direction comes from the S1 product or catalogue, or
 #                      from the incidence-angle raster itself (any sensor).
 #   ORBIT_DIRECTION    ASCENDING / DESCENDING; Sentinel-1 only, rarely needed (see cal_LIA.py)
+#   RAPID_SAMPLE_MASK  auto (default): low-incidence switch on when the smallest ellipsoid incidence
+#                      angle (input/incidence_min_deg.txt) is below 20 deg: ocean-connected water
+#                      left out of the initial sample, -11 dB median cap (sample_mask.py); old / all
+#                      force it off / on
 #   DESERT_MASK_VRT    global desert raster (VRT); unset = no desert step (warning)
 #   SNOW_MODEL=auto    auto: ERA5 when it covers the S1 hour (about 6 days behind), else GFS
 #                      (real time); gfs: always GFS
@@ -97,6 +101,7 @@ stage_input() {  # sets vv, vh, lia
             || { echo "download/SNAP failed"; return 1; }
         local angle; angle=$(find "$I" -maxdepth 1 -name '*incidenceAngleFromEllipsoid.tif' -print -quit)
         [[ -s $vv && -s $vh && -n "$angle" ]] || { echo "SNAP outputs incomplete"; return 1; }
+        py_s1 "$S1/inc_min.py" "$angle" "$I/incidence_min_deg.txt" >> "$log" 2>&1 || echo "[$s] input: incidence minimum not computed"
         py_s1 "$S1/cal_LIA.py" "$s" "$I" --incidence-angle "$angle" --metadata-dir "$I" \
             ${orbit_direction:+--orbit-direction "$orbit_direction"} >> "$log" 2>&1 || { echo "LIA failed"; return 1; }
         # Keep only what a rerun needs (Gamma0_VV/VH, LIA); SNAP intermediates go.
@@ -112,6 +117,10 @@ stage_input() {  # sets vv, vh, lia
         fi
         if [[ -f $inc ]]; then
             vv=$I/Gamma0_VV.tif; vh=$I/Gamma0_VH.tif
+            if [[ ! -s $I/incidence_min_deg.txt ]]; then
+                mkdir -p "$I"
+                py_s1 "$S1/inc_min.py" "$inc" "$I/incidence_min_deg.txt" >> "$log" 2>&1 || echo "[$s] input: incidence minimum not computed"
+            fi
         else
             echo "[$s] input: no $inc_name: VV/VH taken as normalized" | tee -a "$log"
             vv=$uvv; vh=$uvh
@@ -146,6 +155,8 @@ for s in "$@"; do
     stage_input "$s" "$X" || { echo "[$s] FAILED input (see logs/download.log)" >&2; failed+=("$s:input"); continue; }
     printf 'VV=%s\nVH=%s\nLIA=%s\n' "$vv" "$vh" "$lia" > "$X/logs/inputs.txt"
 
+    # low-incidence switch (sample_mask.py): smallest ellipsoid incidence angle of the scene, if known
+    if [[ -s $X/input/incidence_min_deg.txt ]]; then export RAPID_INC_MIN=$(head -1 "$X/input/incidence_min_deg.txt"); else unset RAPID_INC_MIN; fi
     morph=$X/rapid/Morph_no_coh.tif
     if [[ ! -s $morph ]]; then
         echo "[$s] rapid"

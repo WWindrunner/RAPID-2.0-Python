@@ -252,6 +252,16 @@ def Load_Data(args):
     if hasattr(ds.ocean_mask, "rechunk"):
         ds.ocean_mask = ds.ocean_mask.rechunk(ds.img_lp.chunks)
 
+    # Low-incidence switch (sample_mask.py): ocean mask for the initial water sample only; morphology keeps ds.ocean_mask
+    import sample_mask
+    if sample_mask.mode() != "old":
+        _np = lambda a: np.asarray(a.compute() if hasattr(a, "compute") else a).squeeze()
+        _new = sample_mask.build(infilepath[0], _np(ds.ocean_mask), _np(ds.water_occurrence), _np(ds.land_cover))
+        ds.sample_mask = da.from_array(_new.astype(np.uint8), chunks=ds.img_lp.chunks)
+        save_ancillary_tif(ds.sample_mask, args, out_name=f"{args.granules}_sample_ocean_mask.tif", dtype="uint8", nodata=255)
+    else:
+        ds.sample_mask = None
+
     # save preprocessed / clipped ocean mask
     #save_ancillary_tif(
     #    ds.ocean_mask,
